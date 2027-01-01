@@ -226,18 +226,42 @@ impl Graph {
     pub fn update_cache(&mut self) {
         let Graph { vertices, bubbles } = self;
 
-        // 1. Update edges
+        // 1. Update edges (once per undirected edge; twin reuses negated area/centroid and reversed points)
         let vkeys: Vec<_> = vertices.inner.keys().collect();
+        let mut scratch_pts = Vec::with_capacity(48);
         for vkey in vkeys {
             for slot in Slot::all() {
                 let ekey = EdgeKey::new(vkey, slot);
+                let twin = vertices.get_edge(ekey).twin;
+                if ekey >= twin {
+                    continue;
+                }
+
                 let arc = vertices.get_arc(ekey);
                 let area = arc.area();
-                let edge = vertices.get_edge_mut(ekey);
-                edge.area = area;
-                edge.points.clear();
-                arc.flatten(&mut edge.points);
-                edge.centroid_contrib = arc.centroid_contrib_from_points(&edge.points);
+                scratch_pts.clear();
+                arc.flatten(&mut scratch_pts);
+                let centroid_contrib = arc.centroid_contrib_from_points(&scratch_pts);
+
+                {
+                    let edge = vertices.get_edge_mut(ekey);
+                    edge.area = area;
+                    edge.centroid_contrib = centroid_contrib;
+                    edge.points.clear();
+                    edge.points.extend_from_slice(&scratch_pts);
+                }
+
+                {
+                    let twin_edge = vertices.get_edge_mut(twin);
+                    twin_edge.area = -area;
+                    twin_edge.centroid_contrib = -centroid_contrib;
+                    twin_edge.points.clear();
+                    twin_edge.points.reserve(scratch_pts.len());
+                    twin_edge.points.push(arc.p1);
+                    twin_edge
+                        .points
+                        .extend(scratch_pts[1..].iter().rev().copied());
+                }
             }
         }
 

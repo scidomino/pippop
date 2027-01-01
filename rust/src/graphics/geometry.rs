@@ -291,47 +291,142 @@ impl EllipticArc {
     }
 
     /// Evaluates the 6x6 symmetric local mass matrix `(1/2) * integral_{-1}^1 J^T J ds`
-    /// (unit wall mass `m = 1`) via 4-point Gauss-Legendre quadrature.
+    /// (unit wall mass `m = 1`) via 4-point Gauss-Legendre quadrature, exploiting
+    /// `±s` symmetry to evaluate trig functions at only 2 positive nodes.
     pub fn local_mass_matrix(&self) -> [[f32; 6]; 6] {
+        let sigma = self.sigma();
+        let sig = sigma as f64;
+        let e_eta = self.eta().exp();
+        let a = self.half_chord();
+        let a_perp = a.perp();
+
+        let small = sig.abs() < SMALL_SIGMA;
+        let sig2 = sig * sig;
+        let theta = if small { 0.0 } else { 2.0 * sig.atan() };
+        let one_plus = 1.0 + sig2;
+        let one_minus = 1.0 - sig2;
+        let inv_2sig = if small { 0.0 } else { 0.5 / sig };
+        let inv_2sig2 = if small { 0.0 } else { 0.5 / sig2 };
+
         let mut m = [[0.0_f32; 6]; 6];
-        for q in 0..4 {
-            let j = self.jacobian(GL4_NODES[q]);
+
+        // GL4_NODES[2] and GL4_NODES[3] are the two positive nodes (+s0, +s1);
+        // their negatives (-s0, -s1) share identical weights and satisfy:
+        //   alpha(-s) = -alpha(s),       beta(-s) = +beta(s)
+        //   alpha_sig(-s) = -alpha_sig(s), beta_sig(-s) = +beta_sig(s)
+        for q in 2..4 {
+            let s = GL4_NODES[q] as f64;
             let w = 0.5 * GL4_WEIGHTS[q];
-            for r in 0..6 {
-                for c in r..6 {
-                    let val = w * (j[0][r] * j[0][c] + j[1][r] * j[1][c]);
-                    m[r][c] += val;
+
+            let (al, be, al_s, be_s) = if small {
+                let s2 = s * s;
+                let om = 1.0 - s2;
+                (
+                    (s + (2.0 / 3.0) * s * om * sig2) as f32,
+                    (om * sig - om * (1.0 + s2) * sig * sig2 / 3.0) as f32,
+                    ((4.0 / 3.0) * s * om * sig) as f32,
+                    (om - om * (1.0 + s2) * sig2) as f32,
+                )
+            } else {
+                let (sn, cs) = (s * theta).sin_cos();
+                (
+                    (one_plus * sn * inv_2sig) as f32,
+                    ((one_plus * cs - one_minus) * inv_2sig) as f32,
+                    ((2.0 * sig * s * cs - one_minus * sn) * inv_2sig2) as f32,
+                    ((one_plus - 2.0 * sig * s * sn - one_minus * cs) * inv_2sig2) as f32,
+                )
+            };
+
+            let de_deta = e_eta * be * a_perp;
+            let r = 0.5 * e_eta * be;
+            let c0_pos = 0.5 * (1.0 - al);
+            let c1_pos = 0.5 * (1.0 + al);
+
+            // +s node
+            let de_dsig_pos = al_s * a + e_eta * be_s * a_perp;
+            let du_pos = de_deta + de_dsig_pos;
+            let dv_pos = de_deta - de_dsig_pos;
+            let jp = [
+                [du_pos.x, dv_pos.x, c0_pos, r, c1_pos, -r],
+                [du_pos.y, dv_pos.y, -r, c0_pos, r, c1_pos],
+            ];
+
+            // -s node (alpha -> -al, alpha_sig -> -al_s, beta & beta_sig unchanged)
+            let de_dsig_neg = -al_s * a + e_eta * be_s * a_perp;
+            let du_neg = de_deta + de_dsig_neg;
+            let dv_neg = de_deta - de_dsig_neg;
+            let jn = [
+                [du_neg.x, dv_neg.x, c1_pos, r, c0_pos, -r],
+                [du_neg.y, dv_neg.y, -r, c1_pos, r, c0_pos],
+            ];
+
+            for row in 0..6 {
+                let p0 = jp[0][row];
+                let p1 = jp[1][row];
+                let n0 = jn[0][row];
+                let n1 = jn[1][row];
+                for col in row..6 {
+                    m[row][col] +=
+                        w * (p0 * jp[0][col] + p1 * jp[1][col] + n0 * jn[0][col] + n1 * jn[1][col]);
                 }
             }
         }
-        for r in 0..6 {
-            for c in 0..r {
-                m[r][c] = m[c][r];
+        for row in 0..6 {
+            for col in 0..row {
+                m[row][col] = m[col][row];
             }
         }
         m
     }
 
-    /// Flattens the elliptic arc into a polyline (start-inclusive, end-exclusive).
+    /// Flattens the elliptic arc into a polyline (start-inclusive, end-exclusive)
+    /// using incremental angle rotation (zero trig inside the loop).
     pub fn flatten(&self, points: &mut Vec<Vec2>) {
         let sigma = self.sigma();
-        if sigma.abs() < 1e-3 {
+        let abs_sig = sigma.abs();
+        if abs_sig < 1e-3 {
             points.push(self.p0);
             return;
         }
-        let d = self.half_chord().length();
-        let theta = 2.0 * sigma.abs().atan();
-        let sig2 = sigma * sigma;
-        let psi = (1.0 + sig2) * sigma.abs().atan() / sigma.abs();
-        let stretch = self.eta().exp().max(1.0);
-        let est = ((d * stretch * theta * psi) / (2.0 * FLATNESS))
+
+        let a = self.half_chord();
+        let d = a.length();
+        let sig = sigma as f64;
+        let abs_sig64 = abs_sig as f64;
+        let at_abs = abs_sig64.atan();
+        let theta_abs = 2.0 * at_abs;
+        let sig2 = sig * sig;
+        let psi = (1.0 + sig2) * at_abs / abs_sig64;
+        let e_eta = self.eta().exp();
+        let stretch = e_eta.max(1.0) as f64;
+        let est = ((d as f64 * stretch * theta_abs * psi) / (2.0 * FLATNESS as f64))
             .sqrt()
             .ceil() as usize;
         let segments = est.clamp(2, 48);
 
-        for i in 0..segments {
-            let s = -1.0 + 2.0 * (i as f32) / (segments as f32);
-            points.push(self.eval(s));
+        let theta = 2.0 * sig.atan();
+        let dth = 2.0 * theta / (segments as f64);
+        let (sin_dth, cos_dth) = dth.sin_cos();
+
+        // Start at s = -1 => angle = -theta, where sin(-theta) = -2*sig/(1+sig^2), cos(-theta) = (1-sig^2)/(1+sig^2)
+        let inv_one_plus = 1.0 / (1.0 + sig2);
+        let mut sn = -2.0 * sig * inv_one_plus;
+        let mut cs = (1.0 - sig2) * inv_one_plus;
+
+        let m = self.midpoint();
+        let a_perp = a.perp();
+        let scale_a = ((1.0 + sig2) / (2.0 * sig)) as f32 * a;
+        let scale_b = (e_eta as f64 * (1.0 + sig2) / (2.0 * sig)) as f32 * a_perp;
+        let offset_b = m - (e_eta as f64 * (1.0 - sig2) / (2.0 * sig)) as f32 * a_perp;
+
+        points.reserve(segments);
+        points.push(self.p0);
+        for _ in 1..segments {
+            let next_sn = sn * cos_dth + cs * sin_dth;
+            let next_cs = cs * cos_dth - sn * sin_dth;
+            sn = next_sn;
+            cs = next_cs;
+            points.push(offset_b + (sn as f32) * scale_a + (cs as f32) * scale_b);
         }
     }
 
@@ -838,5 +933,50 @@ mod tests {
             + bot.centroid_contrib_from_points(&pts_bot))
             / area;
         assert!((centroid - center).length() < 0.5);
+    }
+
+    #[test]
+    fn test_elliptic_arc_optimized_mass_and_flatten_match_direct() {
+        let p0 = vec2(-18.0, 11.0);
+        let p1 = vec2(27.0, -14.0);
+        for &(u, v) in &[(0.0, 0.0), (0.6, -0.4), (1.3, -0.9), (-0.5, 0.8)] {
+            let arc = EllipticArc::new(p0, p1, u, v);
+
+            // Compare symmetry-optimized local_mass_matrix against direct 4-pt jacobian sum
+            let m_opt = arc.local_mass_matrix();
+            let mut m_ref = [[0.0_f32; 6]; 6];
+            for q in 0..4 {
+                let j = arc.jacobian(GL4_NODES[q]);
+                let w = 0.5 * GL4_WEIGHTS[q];
+                for r in 0..6 {
+                    for c in 0..6 {
+                        m_ref[r][c] += w * (j[0][r] * j[0][c] + j[1][r] * j[1][c]);
+                    }
+                }
+            }
+            for r in 0..6 {
+                for c in 0..6 {
+                    assert!(
+                        (m_opt[r][c] - m_ref[r][c]).abs() <= 1e-3 * m_ref[r][c].abs().max(1.0),
+                        "mass[{r}][{c}] mismatch at ({u},{v}): opt={} ref={}",
+                        m_opt[r][c],
+                        m_ref[r][c]
+                    );
+                }
+            }
+
+            // Compare incremental-angle flatten against direct eval(s)
+            let mut pts = Vec::new();
+            arc.flatten(&mut pts);
+            let n = pts.len();
+            for (i, &pt) in pts.iter().enumerate() {
+                let s = -1.0 + 2.0 * (i as f32) / (n as f32);
+                let expected = arc.eval(s);
+                assert!(
+                    (pt - expected).length() < 1e-3,
+                    "flatten pt[{i}] mismatch at ({u},{v}): got {pt}, expected {expected}"
+                );
+            }
+        }
     }
 }

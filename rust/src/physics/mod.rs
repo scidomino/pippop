@@ -35,8 +35,13 @@ const MU_REL: f32 = 0.05;
 const MU_ABS: f32 = 1.0;
 const PCG_ITERS: usize = 5;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct EdgeSchur {
+    ekey: EdgeKey,
+    twin: EdgeKey,
+    vi: usize,
+    vj: usize,
+    d: f32,
     a_inv_f: [f32; 2],
     ab: [[f32; 4]; 2],
 }
@@ -48,10 +53,8 @@ pub fn advance_frame(graph: &mut Graph) {
     surface::update_force(graph, &mut force);
     gravity::update_force(graph, &mut force);
 
-    let (vertex_accels, edge_schur) = solve_vertex(graph, &force);
-    let accels = solve_edge(graph, &vertex_accels, &edge_schur);
-
-    accelerate(graph, &accels);
+    let (vkeys, vertex_accels, edges) = solve_vertex(graph, &force);
+    accelerate(graph, &vkeys, &vertex_accels, &edges);
     graph.update_cache();
 }
 
@@ -73,63 +76,64 @@ fn safe_inv_mat2(m: Mat2) -> Mat2 {
     }
 }
 
-fn apply_schur(
-    graph: &Graph,
-    diag: &SecondaryMap<VertexKey, Mat2>,
-    off_diag: &SecondaryMap<VertexKey, [Mat2; 3]>,
-    x: &SecondaryMap<VertexKey, Vec2>,
-) -> SecondaryMap<VertexKey, Vec2> {
-    let mut out = SecondaryMap::new();
-    for (vkey, vertex) in &graph.vertices {
-        let mut y = diag[vkey] * x[vkey];
-        let off = &off_diag[vkey];
-        for slot in Slot::all() {
-            let neighbor = vertex.edges[slot].twin.vertex;
-            y += off[slot] * x[neighbor];
-        }
-        out.insert(vkey, y);
+#[inline]
+fn apply_schur_into(
+    diag: &[Mat2],
+    off_diag: &[[Mat2; 3]],
+    neighbors: &[[usize; 3]],
+    x: &[Vec2],
+    out: &mut [Vec2],
+) {
+    for i in 0..diag.len() {
+        let off = &off_diag[i];
+        let nb = &neighbors[i];
+        out[i] = diag[i] * x[i] + off[0] * x[nb[0]] + off[1] * x[nb[1]] + off[2] * x[nb[2]];
     }
-    out
 }
 
-fn dot_vertex_map(a: &SecondaryMap<VertexKey, Vec2>, b: &SecondaryMap<VertexKey, Vec2>) -> f32 {
+#[inline]
+fn dot_slice(a: &[Vec2], b: &[Vec2]) -> f32 {
     let mut sum = 0.0;
-    for (k, &va) in a {
-        sum += va.dot(b[k]);
+    for i in 0..a.len() {
+        sum += a[i].dot(b[i]);
     }
     sum
 }
 
-fn solve_vertex(
-    graph: &Graph,
-    force: &GraphVector,
-) -> (
-    SecondaryMap<VertexKey, Vec2>,
-    SecondaryMap<VertexKey, [EdgeSchur; 3]>,
-) {
-    let mut diag: SecondaryMap<VertexKey, Mat2> = SecondaryMap::new();
-    let mut off_diag: SecondaryMap<VertexKey, [Mat2; 3]> = SecondaryMap::new();
-    let mut rhs: SecondaryMap<VertexKey, Vec2> = SecondaryMap::new();
-    let mut edge_schur: SecondaryMap<VertexKey, [EdgeSchur; 3]> = SecondaryMap::new();
+fn solve_vertex(graph: &Graph, force: &GraphVector) -> (Vec<VertexKey>, Vec<Vec2>, Vec<EdgeSchur>) {
+    let n_v = graph.vertices.len();
+    let mut vkeys = Vec::with_capacity(n_v);
+    let mut v_idx: SecondaryMap<VertexKey, usize> = SecondaryMap::with_capacity(n_v);
+    let mut rhs = Vec::with_capacity(n_v);
 
     for vkey in graph.vertices.keys() {
-        diag.insert(vkey, Mat2::ZERO);
-        off_diag.insert(vkey, [Mat2::ZERO; 3]);
-        rhs.insert(vkey, force.get_vertex(vkey));
-        edge_schur.insert(vkey, [EdgeSchur::default(); 3]);
+        let idx = vkeys.len();
+        vkeys.push(vkey);
+        v_idx.insert(vkey, idx);
+        rhs.push(force.get_vertex(vkey));
     }
 
+    let mut diag = vec![Mat2::ZERO; n_v];
+    let mut off_diag = vec![[Mat2::ZERO; 3]; n_v];
+    let mut neighbors = vec![[0_usize; 3]; n_v];
+    let mut edges = Vec::with_capacity(n_v * 3 / 2);
+
     // Assemble per-edge 6x6 mass matrix and perform exact 2x2 Schur complement elimination
-    for vkey in graph.vertices.keys() {
-        for ekey in vkey.edge_keys() {
-            let edge = graph.vertices.get_edge(ekey);
-            let twin = edge.twin;
+    for (vi, &vkey) in vkeys.iter().enumerate() {
+        let vertex = &graph.vertices[vkey];
+        for slot in Slot::all() {
+            let ekey = EdgeKey::new(vkey, slot);
+            let twin = vertex.edges[slot].twin;
+            let vj = v_idx[twin.vertex];
+            neighbors[vi][slot.as_usize()] = vj;
+
             if ekey >= twin {
                 continue;
             }
 
             let arc = graph.vertices.get_arc(ekey);
             let d2 = arc.half_chord().length_squared();
+            let d = d2.sqrt();
             let mu = MU_REL * d2 + MU_ABS;
             let me = arc.local_mass_matrix();
 
@@ -158,12 +162,10 @@ fn solve_vertex(
                 }
             }
 
-            let vi = ekey.vertex;
-            let vj = twin.vertex;
             diag[vi] += mat2_from_block(&se, 0, 0);
             diag[vj] += mat2_from_block(&se, 2, 2);
-            off_diag[vi][ekey.slot] = mat2_from_block(&se, 0, 2);
-            off_diag[vj][twin.slot] = mat2_from_block(&se, 2, 0);
+            off_diag[vi][slot.as_usize()] = mat2_from_block(&se, 0, 2);
+            off_diag[vj][twin.slot.as_usize()] = mat2_from_block(&se, 2, 0);
 
             let fu = force.get_edge(ekey);
             let fv = force.get_edge(twin);
@@ -174,137 +176,114 @@ fn solve_vertex(
             rhs[vj].x -= me[0][4] * a_inv_f[0] + me[1][4] * a_inv_f[1];
             rhs[vj].y -= me[0][5] * a_inv_f[0] + me[1][5] * a_inv_f[1];
 
-            edge_schur[vi][ekey.slot] = EdgeSchur { a_inv_f, ab };
+            edges.push(EdgeSchur {
+                ekey,
+                twin,
+                vi,
+                vj,
+                d,
+                a_inv_f,
+                ab,
+            });
         }
     }
 
     // Solve S * x = rhs via block-Jacobi Preconditioned Conjugate Gradient (PCG)
-    let mut d_inv: SecondaryMap<VertexKey, Mat2> = SecondaryMap::new();
-    let mut x: SecondaryMap<VertexKey, Vec2> = SecondaryMap::new();
-    for vkey in graph.vertices.keys() {
-        let inv = safe_inv_mat2(diag[vkey]);
-        d_inv.insert(vkey, inv);
-        x.insert(vkey, inv * rhs[vkey]);
+    // using flat contiguous slices with zero allocations inside the loop.
+    let mut d_inv = Vec::with_capacity(n_v);
+    let mut x = Vec::with_capacity(n_v);
+    for i in 0..n_v {
+        let inv = safe_inv_mat2(diag[i]);
+        d_inv.push(inv);
+        x.push(inv * rhs[i]);
     }
 
-    let sx = apply_schur(graph, &diag, &off_diag, &x);
-    let mut r: SecondaryMap<VertexKey, Vec2> = SecondaryMap::new();
-    let mut z: SecondaryMap<VertexKey, Vec2> = SecondaryMap::new();
-    let mut p: SecondaryMap<VertexKey, Vec2> = SecondaryMap::new();
-    for vkey in graph.vertices.keys() {
-        let rv = rhs[vkey] - sx[vkey];
-        let zv = d_inv[vkey] * rv;
-        r.insert(vkey, rv);
-        z.insert(vkey, zv);
-        p.insert(vkey, zv);
+    let mut ap = vec![Vec2::ZERO; n_v];
+    apply_schur_into(&diag, &off_diag, &neighbors, &x, &mut ap);
+
+    let mut r = Vec::with_capacity(n_v);
+    let mut z = Vec::with_capacity(n_v);
+    let mut p = Vec::with_capacity(n_v);
+    for i in 0..n_v {
+        let rv = rhs[i] - ap[i];
+        let zv = d_inv[i] * rv;
+        r.push(rv);
+        z.push(zv);
+        p.push(zv);
     }
 
-    let mut rz_old = dot_vertex_map(&r, &z);
+    let mut rz_old = dot_slice(&r, &z);
     for _ in 0..PCG_ITERS {
         if rz_old < 1e-12 {
             break;
         }
-        let ap = apply_schur(graph, &diag, &off_diag, &p);
-        let pap = dot_vertex_map(&p, &ap);
+        apply_schur_into(&diag, &off_diag, &neighbors, &p, &mut ap);
+        let pap = dot_slice(&p, &ap);
         if pap <= 1e-12 {
             break;
         }
         let alpha = rz_old / pap;
-        for vkey in graph.vertices.keys() {
-            x[vkey] += alpha * p[vkey];
-            r[vkey] -= alpha * ap[vkey];
-            z[vkey] = d_inv[vkey] * r[vkey];
+        for i in 0..n_v {
+            x[i] += alpha * p[i];
+            r[i] -= alpha * ap[i];
+            z[i] = d_inv[i] * r[i];
         }
-        let rz_new = dot_vertex_map(&r, &z);
+        let rz_new = dot_slice(&r, &z);
         let beta = rz_new / rz_old;
-        for vkey in graph.vertices.keys() {
-            p[vkey] = z[vkey] + beta * p[vkey];
+        for i in 0..n_v {
+            p[i] = z[i] + beta * p[i];
         }
         rz_old = rz_new;
     }
 
-    (x, edge_schur)
+    (vkeys, x, edges)
 }
 
-fn solve_edge(
-    graph: &Graph,
-    vertex_accels: &SecondaryMap<VertexKey, Vec2>,
-    edge_schur: &SecondaryMap<VertexKey, [EdgeSchur; 3]>,
-) -> GraphVector {
-    let mut accels = GraphVector::new();
-    for vkey in graph.vertices.keys() {
-        accels.add_vertex(vkey, vertex_accels[vkey]);
-        for ekey in vkey.edge_keys() {
-            let twin = graph.vertices.get_edge(ekey).twin;
-            if ekey >= twin {
-                continue;
-            }
-            let es = &edge_schur[vkey][ekey.slot];
-            let qi = vertex_accels[ekey.vertex];
-            let qj = vertex_accels[twin.vertex];
-            let qv = [qi.x, qi.y, qj.x, qj.y];
-
-            let mut qu = es.a_inv_f[0];
-            let mut qv_edge = es.a_inv_f[1];
-            for c in 0..4 {
-                qu -= es.ab[0][c] * qv[c];
-                qv_edge -= es.ab[1][c] * qv[c];
-            }
-            accels.add_edge(ekey, qu);
-            accels.add_edge(twin, qv_edge);
-        }
-    }
-    accels
-}
-
-fn accelerate(graph: &mut Graph, accels: &GraphVector) {
-    let vkeys: Vec<VertexKey> = graph.vertices.keys().collect();
-    for &vkey in &vkeys {
-        accelerate_point(&mut graph.vertices[vkey].point, accels.get_vertex(vkey));
+fn accelerate(graph: &mut Graph, vkeys: &[VertexKey], vertex_accels: &[Vec2], edges: &[EdgeSchur]) {
+    for i in 0..vkeys.len() {
+        accelerate_point(&mut graph.vertices[vkeys[i]].point, vertex_accels[i]);
     }
 
-    for &vkey in &vkeys {
-        for slot in Slot::all() {
-            let ekey = EdgeKey::new(vkey, slot);
-            let twin = graph.vertices.get_edge(ekey).twin;
-            if ekey >= twin {
-                continue;
-            }
+    for es in edges {
+        let qi = vertex_accels[es.vi];
+        let qj = vertex_accels[es.vj];
+        let qv = [qi.x, qi.y, qj.x, qj.y];
 
-            let au = accels.get_edge(ekey);
-            let av = accels.get_edge(twin);
-
-            let arc = graph.vertices.get_arc(ekey);
-            let d = arc.half_chord().length();
-            let u_shape = graph.vertices.get_edge(ekey).shape;
-            let v_shape = graph.vertices.get_edge(twin).shape;
-
-            // Clamp velocities in the orthogonal (sigma, eta) basis so an eta spike
-            // never cancels sigma motion, and cap apex speed to MAX_VELOCITY px/frame.
-            let max_sig_vel = (MAX_VELOCITY / d.max(10.0)).min(MAX_SIGMA_VELOCITY);
-            let sig_vel = ((u_shape.velocity - v_shape.velocity) * FRICTION + (au - av))
-                .clamp(-max_sig_vel, max_sig_vel);
-            let eta_vel = ((u_shape.velocity + v_shape.velocity) * FRICTION + (au + av))
-                .clamp(-MAX_ETA_VELOCITY, MAX_ETA_VELOCITY);
-
-            let u_vel = 0.5 * (eta_vel + sig_vel);
-            let v_vel = 0.5 * (eta_vel - sig_vel);
-
-            let sig_val = (u_shape.value - v_shape.value) + sig_vel;
-            let eta_val =
-                ((u_shape.value + v_shape.value) + eta_vel).clamp(-MAX_ETA_CLAMP, MAX_ETA_CLAMP);
-
-            let u_val = 0.5 * (eta_val + sig_val);
-            let v_val = 0.5 * (eta_val - sig_val);
-
-            let u_edge = graph.vertices.get_edge_mut(ekey);
-            u_edge.shape.velocity = u_vel;
-            u_edge.shape.value = u_val;
-
-            let v_edge = graph.vertices.get_edge_mut(twin);
-            v_edge.shape.velocity = v_vel;
-            v_edge.shape.value = v_val;
+        let mut au = es.a_inv_f[0];
+        let mut av = es.a_inv_f[1];
+        for c in 0..4 {
+            au -= es.ab[0][c] * qv[c];
+            av -= es.ab[1][c] * qv[c];
         }
+
+        let u_shape = graph.vertices.get_edge(es.ekey).shape;
+        let v_shape = graph.vertices.get_edge(es.twin).shape;
+
+        // Clamp velocities in the orthogonal (sigma, eta) basis so an eta spike
+        // never cancels sigma motion, and cap apex speed to MAX_VELOCITY px/frame.
+        let max_sig_vel = (MAX_VELOCITY / es.d.max(10.0)).min(MAX_SIGMA_VELOCITY);
+        let sig_vel = ((u_shape.velocity - v_shape.velocity) * FRICTION + (au - av))
+            .clamp(-max_sig_vel, max_sig_vel);
+        let eta_vel = ((u_shape.velocity + v_shape.velocity) * FRICTION + (au + av))
+            .clamp(-MAX_ETA_VELOCITY, MAX_ETA_VELOCITY);
+
+        let u_vel = 0.5 * (eta_vel + sig_vel);
+        let v_vel = 0.5 * (eta_vel - sig_vel);
+
+        let sig_val = (u_shape.value - v_shape.value) + sig_vel;
+        let eta_val =
+            ((u_shape.value + v_shape.value) + eta_vel).clamp(-MAX_ETA_CLAMP, MAX_ETA_CLAMP);
+
+        let u_val = 0.5 * (eta_val + sig_val);
+        let v_val = 0.5 * (eta_val - sig_val);
+
+        let u_edge = graph.vertices.get_edge_mut(es.ekey);
+        u_edge.shape.velocity = u_vel;
+        u_edge.shape.value = u_val;
+
+        let v_edge = graph.vertices.get_edge_mut(es.twin);
+        v_edge.shape.velocity = v_vel;
+        v_edge.shape.value = v_val;
     }
 }
 
