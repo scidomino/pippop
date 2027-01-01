@@ -92,22 +92,25 @@ pub fn draw_bubble(resources: &Resources, style: &BubbleStyle, points: &[Vec2], 
 }
 
 pub fn draw_ctrl_points(graph: &Graph) {
-    for (_, vertex) in &graph.vertices {
-        for edge in &vertex.edges {
-            // Draw edge control point
-            draw_circle(
-                edge.point.position.x,
-                edge.point.position.y,
-                1.0,
-                colors::YELLOW,
-            );
+    for (vkey, _) in &graph.vertices {
+        for ekey in vkey.edge_keys() {
+            let edge = graph.vertices.get_edge(ekey);
+            if ekey >= edge.twin {
+                continue;
+            }
+            let arc = graph.vertices.get_arc(ekey);
+            let mid = arc.midpoint();
+            let apex = arc.apex();
 
-            // Draw line from vertex to control point
+            // Draw arc midpoint apex
+            draw_circle(apex.x, apex.y, 1.5, colors::YELLOW);
+
+            // Draw line from chord midpoint to arc apex
             draw_line(
-                vertex.point.position.x,
-                vertex.point.position.y,
-                edge.point.position.x,
-                edge.point.position.y,
+                mid.x,
+                mid.y,
+                apex.x,
+                apex.y,
                 0.5,
                 Color::new(1.0, 1.0, 1.0, 0.3),
             );

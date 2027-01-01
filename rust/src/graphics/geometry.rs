@@ -2,7 +2,6 @@ use macroquad::prelude::*;
 use std::f32::consts::PI;
 
 const FLATNESS: f32 = 0.5;
-const MAX_DEPTH: u32 = 10;
 
 /// 4-point Gauss-Legendre quadrature nodes and weights on [-1, 1].
 const GL4_NODES: [f32; 4] = [-0.861_136_3, -0.339_981_05, 0.339_981_05, 0.861_136_3];
@@ -348,86 +347,6 @@ impl EllipticArc {
             acc += (a + b) * cross;
         }
         acc / 6.0
-    }
-}
-
-pub struct Bezier {
-    pub x: Vec4,
-    pub y: Vec4,
-}
-
-impl Bezier {
-    pub fn from_points(s: Vec2, sc: Vec2, ec: Vec2, e: Vec2) -> Self {
-        Self {
-            x: Vec4::new(s.x, sc.x, ec.x, e.x),
-            y: Vec4::new(s.y, sc.y, ec.y, e.y),
-        }
-    }
-
-    /// Calculates area contribution from the start vertex and first control point only.
-    /// In the half-edge graph, (edge.half_area - twin_edge.half_area) completes
-    /// the total area integral for the Bezier curve.
-    pub fn half_area(&self) -> f32 {
-        const AREA_ROW0: Vec4 = Vec4::new(-10.0, -6.0, -3.0, -1.0);
-        const AREA_ROW1: Vec4 = Vec4::new(6.0, 0.0, -3.0, -3.0);
-        (self.x.x * self.y.dot(AREA_ROW0) + self.x.y * self.y.dot(AREA_ROW1)) / 20.0
-    }
-
-    pub fn half_centroid(&self) -> Vec2 {
-        const M0: Mat4 = Mat4::from_cols(
-            Vec4::new(-280.0, -105.0, -30.0, -5.0),
-            Vec4::new(105.0, -45.0, -45.0, -15.0),
-            Vec4::new(30.0, 0.0, 0.0, 0.0),
-            Vec4::new(5.0, 3.0, 0.0, 0.0),
-        );
-
-        const M1: Mat4 = Mat4::from_cols(
-            Vec4::new(0.0, 0.0, 0.0, 0.0),
-            Vec4::new(45.0, 0.0, -27.0, -18.0),
-            Vec4::new(45.0, 27.0, 0.0, 0.0),
-            Vec4::new(12.0, 18.0, 0.0, 0.0),
-        );
-
-        let v_x = (M0 * self.x) * self.x.x + (M1 * self.x) * self.x.y;
-        let v_y = (M0 * self.y) * self.y.x + (M1 * self.y) * self.y.y;
-
-        vec2(v_x.dot(self.y), -v_y.dot(self.x)) / 840.0
-    }
-
-    pub fn flatten(&self, points: &mut Vec<Vec2>) {
-        let s = vec2(self.x.x, self.y.x);
-        let sc = vec2(self.x.y, self.y.y);
-        let ec = vec2(self.x.z, self.y.z);
-        let e = vec2(self.x.w, self.y.w);
-        Self::flatten_bezier_recursive(points, s, sc, ec, e, 0);
-    }
-
-    fn flatten_bezier_recursive(
-        points: &mut Vec<Vec2>,
-        p1: Vec2,
-        p2: Vec2,
-        p3: Vec2,
-        p4: Vec2,
-        depth: u32,
-    ) {
-        let d = p4 - p1;
-        let d2 = (p2 - p4).perp_dot(d).abs();
-        let d3 = (p3 - p4).perp_dot(d).abs();
-
-        if depth >= MAX_DEPTH || (d2 + d3) * (d2 + d3) <= FLATNESS * d.length_squared() {
-            points.push(p1);
-            return;
-        }
-
-        let p12 = p1.midpoint(p2);
-        let p23 = p2.midpoint(p3);
-        let p34 = p3.midpoint(p4);
-        let p123 = p12.midpoint(p23);
-        let p234 = p23.midpoint(p34);
-        let p1234 = p123.midpoint(p234);
-
-        Self::flatten_bezier_recursive(points, p1, p12, p123, p1234, depth + 1);
-        Self::flatten_bezier_recursive(points, p1234, p234, p34, p4, depth + 1);
     }
 }
 

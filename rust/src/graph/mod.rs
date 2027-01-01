@@ -15,7 +15,7 @@ use macroquad::math::Vec2;
 use std::cmp::Ordering;
 use vertex::{Vertex, VertexKey, VertexSet};
 
-use crate::graph::point::Point;
+use crate::graph::point::{Point, ScalarParam};
 
 /// A Half-Edge data structure representing the planar graph of bubbles.
 ///
@@ -46,6 +46,13 @@ impl Graph {
         graph.link_twins(e1[0], e2[0]);
         graph.link_twins(e1[1], e2[2]);
         graph.link_twins(e1[2], e2[1]);
+
+        // Give the two outer walls an initial semicircular bulge so the starting
+        // digons have positive area and non-degenerate geometry.
+        graph.vertices.get_edge_mut(e1[0]).shape = ScalarParam::new(0.5);
+        graph.vertices.get_edge_mut(e2[0]).shape = ScalarParam::new(-0.5);
+        graph.vertices.get_edge_mut(e2[1]).shape = ScalarParam::new(0.5);
+        graph.vertices.get_edge_mut(e1[2]).shape = ScalarParam::new(-0.5);
 
         for (s, e) in [(s1, e1[0]), (s2, e1[1]), (BubbleStyle::OpenAir, e1[2])] {
             let b = graph.bubbles.insert(Bubble::new(s));
@@ -173,21 +180,19 @@ impl Graph {
             return;
         }
 
-        let e_point = self.vertices.get_edge(ekey).point;
-        let t_point = self.vertices.get_edge(tkey).point;
-        let eprev_point = self.vertices.get_edge(ekey_prev).point;
-        let tprev_point = self.vertices.get_edge(tkey_prev).point;
+        let eprev_shape = self.vertices.get_edge(ekey_prev).shape;
+        let tprev_shape = self.vertices.get_edge(tkey_prev).shape;
 
         // Perform topological flip by rotating the external connections
         self.link_twins(ekey, tkey_prev_tkey);
         self.link_twins(tkey, ekey_prev_tkey);
         self.link_twins(tkey_prev, ekey_prev);
 
-        // Update control points
-        self.vertices.get_edge_mut(ekey).point = tprev_point;
-        self.vertices.get_edge_mut(tkey).point = eprev_point;
-        self.vertices.get_edge_mut(tkey_prev).point = e_point;
-        self.vertices.get_edge_mut(ekey_prev).point = t_point;
+        // Preserve outer wall half-edge shapes; initialize the newly created flipped wall flat
+        self.vertices.get_edge_mut(ekey).shape = tprev_shape;
+        self.vertices.get_edge_mut(tkey).shape = eprev_shape;
+        self.vertices.get_edge_mut(tkey_prev).shape = ScalarParam::default();
+        self.vertices.get_edge_mut(ekey_prev).shape = ScalarParam::default();
 
         // Rebuild the boundaries of the 4 affected bubbles
         self.rebubble(b_top, ekey);
@@ -226,12 +231,13 @@ impl Graph {
         for vkey in vkeys {
             for slot in Slot::all() {
                 let ekey = EdgeKey::new(vkey, slot);
-                let bezier = vertices.get_bezier(ekey);
+                let arc = vertices.get_arc(ekey);
+                let area = arc.area();
                 let edge = vertices.get_edge_mut(ekey);
-                edge.half_area = bezier.half_area();
-                edge.half_centroid = bezier.half_centroid();
+                edge.area = area;
                 edge.points.clear();
-                bezier.flatten(&mut edge.points);
+                arc.flatten(&mut edge.points);
+                edge.centroid_contrib = arc.centroid_contrib_from_points(&edge.points);
             }
         }
 
@@ -243,11 +249,7 @@ impl Graph {
                     .iter()
                     .fold((0.0, Vec2::ZERO), |(acc_area, acc_centroid), &ekey| {
                         let edge = vertices.get_edge(ekey);
-                        let twin_edge = vertices.get_edge(edge.twin);
-                        (
-                            acc_area + (edge.half_area - twin_edge.half_area),
-                            acc_centroid + (edge.half_centroid - twin_edge.half_centroid),
-                        )
+                        (acc_area + edge.area, acc_centroid + edge.centroid_contrib)
                     });
 
             bubble.area = total_area;
@@ -312,10 +314,10 @@ impl Graph {
                 let edge = &vertex.edges[slot];
                 let twin = edge.twin;
                 let bubble = edge.bubble;
-                let c_pos = edge.point.position;
-                let c_vel = edge.point.velocity;
+                let shape_val = edge.shape.value;
+                let shape_vel = edge.shape.velocity;
                 dump.push_str(&format!(
-                    "    Edge {slot:?}: twin={twin:?}, bubble={bubble:?}, ctrl_pos={c_pos:?}, ctrl_vel={c_vel:?}\n"
+                    "    Edge {slot:?}: twin={twin:?}, bubble={bubble:?}, shape_val={shape_val:.4}, shape_vel={shape_vel:.4}\n"
                 ));
             }
         }
@@ -386,16 +388,20 @@ impl Graph {
             vertex.edges[2].bubble,
         ];
 
-        let vpoint = vertex.point.position;
-        let epoint1 = vertex.edges[0].point.position;
-        let epoint2 = vertex.edges[1].point.position;
+        let old_shape0 = vertex.edges[0].shape;
+        let old_shape1 = vertex.edges[1].shape;
+
+        let arc0 = self.vertices.get_arc(ekeys[0]);
+        let arc1 = self.vertices.get_arc(ekeys[1]);
+        let new_pos1 = arc0.eval(-0.7);
+        let new_pos2 = arc1.eval(-0.7);
 
         let new_vkey1 = self
             .vertices
-            .insert(Vertex::new(Point::from_vec2(vpoint.midpoint(epoint1))));
+            .insert(Vertex::new(Point::from_vec2(new_pos1)));
         let new_vkey2 = self
             .vertices
-            .insert(Vertex::new(Point::from_vec2(vpoint.midpoint(epoint2))));
+            .insert(Vertex::new(Point::from_vec2(new_pos2)));
 
         let new_ekeys1 = new_vkey1.edge_keys();
         let new_ekeys2 = new_vkey2.edge_keys();
@@ -408,6 +414,12 @@ impl Graph {
 
         self.link_twins(new_ekeys2[1], twin_ekeys[1]);
         self.link_twins(new_ekeys2[2], ekeys[1]);
+
+        // Transfer outer wall shapes onto the shortened edges and flatten the new triangle walls
+        self.vertices.get_edge_mut(new_ekeys1[2]).shape = old_shape0;
+        self.vertices.get_edge_mut(new_ekeys2[1]).shape = old_shape1;
+        self.vertices.get_edge_mut(ekeys[0]).shape = ScalarParam::default();
+        self.vertices.get_edge_mut(ekeys[1]).shape = ScalarParam::default();
 
         let new_bkey = self.bubbles.insert(Bubble::new(style));
         self.rebubble(new_bkey, ekeys[0]);
@@ -533,7 +545,7 @@ mod tests {
         // Check for stale keys (simulating a draw call)
         for bubble in graph.bubbles.values() {
             for &ekey in &bubble.edges {
-                graph.vertices.get_bezier(ekey);
+                graph.vertices.get_arc(ekey);
             }
         }
     }

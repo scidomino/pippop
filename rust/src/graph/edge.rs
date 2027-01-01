@@ -1,5 +1,5 @@
 use super::bubble::BubbleKey;
-use super::point::Point;
+use super::point::ScalarParam;
 use super::vertex::VertexKey;
 use macroquad::math::Vec2;
 use std::ops::{Index, IndexMut};
@@ -88,34 +88,33 @@ impl EdgeKey {
 ///
 /// In this half-edge data structure, every physical boundary between two
 /// vertices is represented by two directed `Edge`s (twins) pointing in opposite
-/// directions.
-#[derive(Debug, Clone)]
+/// directions. Each directed edge owns one symmetric scalar shape parameter:
+/// `u` on the forward edge and `v` on its twin.
+#[derive(Debug, Clone, Default)]
 pub struct Edge {
-    /// The physical control point used to curve the edge via Bezier interpolation.
-    pub point: Point,
+    /// Symmetric scalar shape parameter (`u` for this directed half-edge, `v` on its twin).
+    pub shape: ScalarParam,
     /// The opposite half-edge pointing back toward this edge's origin vertex.
     pub twin: EdgeKey,
     /// The bubble bounded by this edge. By convention, traversing the edges
     /// of a bubble in a clockwise direction will have the bubble on the interior.
     pub bubble: BubbleKey,
-    /// The cached partial area contribution of this directed edge's Bezier curve.
-    /// Subtracting the twin's half_area from this yields the net area under the curve segment.
-    pub half_area: f32,
-    /// The cached partial centroid contribution of this directed edge's Bezier curve.
-    /// Subtracting the twin's half_centroid from this yields the net centroid contribution.
-    pub half_centroid: Vec2,
-    /// The flattened points of the Bezier curve (start-inclusive, end-exclusive).
+    /// The cached signed area contribution of this directed edge's elliptic arc.
+    pub area: f32,
+    /// The cached area-weighted centroid contribution of this directed edge.
+    pub centroid_contrib: Vec2,
+    /// The flattened points of the elliptic arc (start-inclusive, end-exclusive).
     pub points: Vec<Vec2>,
 }
 
 impl Edge {
-    pub fn new(point: Point) -> Self {
+    pub fn new(shape: ScalarParam) -> Self {
         Edge {
-            point,
+            shape,
             twin: EdgeKey::default(),
             bubble: BubbleKey::default(),
-            half_area: 0.0,
-            half_centroid: Vec2::ZERO,
+            area: 0.0,
+            centroid_contrib: Vec2::ZERO,
             points: Vec::new(),
         }
     }

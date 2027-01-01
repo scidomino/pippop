@@ -1,6 +1,6 @@
 use super::edge::{Edge, EdgeKey, Slot};
 use super::point::Point;
-use crate::graphics::geometry::Bezier;
+use crate::graphics::geometry::EllipticArc;
 use slotmap::{basic::Iter, basic::IterMut, new_key_type, SlotMap};
 use std::ops::{Deref, DerefMut};
 
@@ -34,7 +34,7 @@ impl Vertex {
     pub fn new(point: Point) -> Self {
         Vertex {
             point,
-            edges: [Edge::new(point), Edge::new(point), Edge::new(point)],
+            edges: [Edge::default(), Edge::default(), Edge::default()],
         }
     }
 
@@ -66,14 +66,14 @@ impl VertexSet {
         (&vertex.edges[key.slot], vertex)
     }
 
-    pub fn get_bezier(&self, ekey: EdgeKey) -> Bezier {
+    pub fn get_arc(&self, ekey: EdgeKey) -> EllipticArc {
         let (edge, vertex) = self.get_edge_and_vertex(ekey);
         let (twin, twin_vertex) = self.get_edge_and_vertex(edge.twin);
-        Bezier::from_points(
+        EllipticArc::new(
             vertex.point.position,
-            edge.point.position,
-            twin.point.position,
             twin_vertex.point.position,
+            edge.shape.value,
+            twin.shape.value,
         )
     }
 

@@ -6,7 +6,7 @@ use slotmap::SecondaryMap;
 #[derive(Debug, Clone, Default)]
 struct Value {
     vertex: Vec2,
-    edges: [Vec2; 3],
+    edges: [f32; 3],
 }
 
 #[derive(Debug, Clone, Default)]
@@ -25,10 +25,10 @@ impl GraphVector {
             .map_or(Vec2::ZERO, |p| p.vertex)
     }
 
-    pub fn get_edge(&self, key: EdgeKey) -> Vec2 {
+    pub fn get_edge(&self, key: EdgeKey) -> f32 {
         self.vertex_to_value
             .get(key.vertex)
-            .map_or(Vec2::ZERO, |p| p.edges[key.slot])
+            .map_or(0.0, |p| p.edges[key.slot])
     }
 
     fn get_mut(&mut self, key: VertexKey) -> &mut Value {
@@ -39,7 +39,7 @@ impl GraphVector {
         self.get_mut(key).vertex += value;
     }
 
-    pub fn add_edge(&mut self, key: EdgeKey, value: Vec2) {
+    pub fn add_edge(&mut self, key: EdgeKey, value: f32) {
         self.get_mut(key.vertex).edges[key.slot] += value;
     }
 }
@@ -65,9 +65,7 @@ mod tests {
         let mut gv = GraphVector::new();
         gv.add_vertex(v1, Vec2::new(1.0, 2.0));
 
-        let result = gv.get_vertex(v1);
-
-        assert_eq!(result, Vec2::new(1.0, 2.0));
+        assert_eq!(gv.get_vertex(v1), Vec2::new(1.0, 2.0));
     }
 
     #[test]
@@ -76,11 +74,9 @@ mod tests {
         let v1 = sm.insert(Vertex::new(Point::default()));
         let e1 = v1.slot(Slot::A);
         let mut gv = GraphVector::new();
-        gv.add_edge(e1, Vec2::new(3.0, 4.0));
+        gv.add_edge(e1, 3.5);
 
-        let result = gv.get_edge(e1);
-
-        assert_eq!(result, Vec2::new(3.0, 4.0));
+        assert_eq!(gv.get_edge(e1), 3.5);
     }
 
     #[test]
@@ -90,12 +86,8 @@ mod tests {
         let v1 = sm.insert(Vertex::new(Point::default()));
         let e1 = v1.slot(Slot::A);
 
-        let vertex_result = gv.get_vertex(v1);
-
-        assert_eq!(vertex_result, Vec2::ZERO);
-
-        let edge_result = gv.get_edge(e1);
-        assert_eq!(edge_result, Vec2::ZERO);
+        assert_eq!(gv.get_vertex(v1), Vec2::ZERO);
+        assert_eq!(gv.get_edge(e1), 0.0);
     }
 
     #[test]
@@ -107,16 +99,10 @@ mod tests {
 
         gv.add_vertex(v1, Vec2::new(1.0, 2.0));
         gv.add_vertex(v1, Vec2::new(1.5, 2.5));
+        assert_eq!(gv.get_vertex(v1), Vec2::new(2.5, 4.5));
 
-        let vertex_result = gv.get_vertex(v1);
-
-        assert_eq!(vertex_result, Vec2::new(2.5, 4.5));
-
-        gv.add_edge(e1, Vec2::new(3.0, 4.0));
-        gv.add_edge(e1, Vec2::new(3.5, 4.5));
-
-        let edge_result = gv.get_edge(e1);
-
-        assert_eq!(edge_result, Vec2::new(6.5, 8.5));
+        gv.add_edge(e1, 3.0);
+        gv.add_edge(e1, 3.5);
+        assert_eq!(gv.get_edge(e1), 6.5);
     }
 }

@@ -72,12 +72,13 @@ impl DebugManager {
         set_camera(ctx.camera);
         crate::graphics::bubble::draw_ctrl_points(&ctx.state.graph);
 
-        // Check orientation of control points and draw a blue dot if not clockwise
-        for (_, vertex) in &ctx.state.graph.vertices {
+        // Check orientation of outgoing wall tangents and draw a blue dot if not clockwise
+        for (vkey, vertex) in &ctx.state.graph.vertices {
             let v_pos = vertex.point.position;
-            let u = vertex.edges[0].point.position - v_pos;
-            let v = vertex.edges[1].point.position - v_pos;
-            let w = vertex.edges[2].point.position - v_pos;
+            let [e0, e1, e2] = vkey.edge_keys();
+            let u = ctx.state.graph.vertices.get_arc(e0).tangent_at_start();
+            let v = ctx.state.graph.vertices.get_arc(e1).tangent_at_start();
+            let w = ctx.state.graph.vertices.get_arc(e2).tangent_at_start();
 
             if u.length_squared() < MIN_EDGE_LEN_SQ
                 || v.length_squared() < MIN_EDGE_LEN_SQ
