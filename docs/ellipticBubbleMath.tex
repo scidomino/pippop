@@ -1,0 +1,830 @@
+\documentclass{article}
+\usepackage{tkz-berge}
+\usepackage{amsmath}
+\usepackage{amssymb}
+
+\title{Numerical simulation of a bubble cluster with elliptic arc walls}
+\author{Tommaso Sciortino}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+\begin{abstract}
+We present a scheme for simulating the motion of a collection of 2-dimensional
+bubbles which touch at 1-dimensional walls. In Section 1, we introduce a model
+where bubble walls are represented as symmetric elliptic arcs parameterized by
+two unbounded, symmetric half-edge coordinates. Using the Euler--Lagrange
+technique, we derive equations of motion for the vertices and wall parameters
+in Section 2. In Section 3, we show how the resulting state-dependent linear
+system can be reduced per edge and solved numerically in linear time per frame
+to produce an animation. Finally, in Section 4, we discuss the approximations
+and sources of error in the model.
+\end{abstract}
+\clearpage
+
+\section{Representation}
+We represent a bubble cluster as a planar graph which partitions the plane into
+faces. Each face represents the interior of a bubble. Each edge represents a
+wall where two bubbles touch. Vertices occur in the graph where multiple bubble
+walls meet at a point.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[]
+\GraphInit[vstyle=Normal]
+\Vertex[]{A}
+\Vertex[a=0, d=2cm]{B}
+\Vertex[a=120, d=2cm]{C}
+\Vertex[a=240, d=2cm]{D}
+\Edge[label={1}](A)(B)
+\Edge[label={2}](A)(C)
+\Edge[label={3}](A)(D)
+\Edge[style={bend left=90}, label={4}](C)(B)
+\Edge[style={bend left=90}, label={5}](B)(D)
+\Edge[style={bend left=90}, label={6}](D)(C)
+\end{tikzpicture}
+\caption{A planar cubic graph.}
+\end{figure}
+
+Since more than one wall may connect the same two vertices the graph is a
+multigraph. Furthermore, since only vertices where three walls meet are
+physically stable we constrain the graph to be 3-regular or ``cubic''.
+Similarly, self-loops are physically unstable and thus disallowed.
+
+\subsection{Bubbles as faces}
+Each bubble face can be defined by the ring of serially connected edges which
+form its border. Consequently each edge belongs to two faces. In addition to
+the normal internal faces there is one external face which represents the air
+outside the bubble cluster.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[]
+\GraphInit[vstyle=Normal]
+\Vertex[]{A}
+\Vertex[a=0, d=2cm]{B}
+\Vertex[a=120, d=2cm]{C}
+\Vertex[a=240, d=2cm]{D}
+\Vertex[Math, a=60, d=1.2cm]{F_1}
+\Vertex[Math, a=180, d=1.2cm]{F_2}
+\Vertex[Math, a=300, d=1.2cm]{F_3}
+\Edge[style={<-,bend left=10}](A)(B)
+\Edge[style={->,bend right=10}](A)(B)
+\Edge[style={<-,bend left=10}](A)(C)
+\Edge[style={->,bend right=10}](A)(C)
+\Edge[style={<-,bend left=10}](A)(D)
+\Edge[style={->,bend right=10}](A)(D)
+\Edge[style={<-,bend left=90}](C)(B)
+\Edge[style={->,bend left=70}](C)(B)
+\Edge[style={<-,bend left=90}](B)(D)
+\Edge[style={->,bend left=70}](B)(D)
+\Edge[style={<-,bend left=90}](D)(C)
+\Edge[style={->,bend left=70}](D)(C)
+\end{tikzpicture}
+\caption{A directed half-edge graph representation.}
+\end{figure}
+
+If we view each edge as a pair of directed half-edges---one in each
+direction---then each face can be defined as a cyclic list of directed edges
+where the head of each is the tail of the next. Consequently, each directed
+edge belongs to exactly one face, and (except for the external face) the
+directed edges of each internal face all run clockwise. This convention makes
+it straightforward to maintain consistent signs when integrating quantities
+around a bubble boundary.
+
+\subsection{Bubble walls as elliptic arcs}
+At equilibrium, a 2-dimensional bubble wall with uniform surface tension and a
+constant pressure difference across it forms a circular arc. During motion,
+however, a wall of fixed enclosed area can still deform and oscillate around
+its circular rest shape. To capture both exact circular equilibria (including
+arcs spanning more than $180^\circ$) and dynamic wobbling, we represent each
+bubble wall as a symmetric elliptic arc.
+
+Consider a directed edge running from vertex $\vec{P}_0(t) = (x_0(t), y_0(t))$
+to vertex $\vec{P}_1(t) = (x_1(t), y_1(t))$. Define the chord midpoint, the
+half-chord vector, and its $90^\circ$ counterclockwise rotation:
+\begin{align}
+\vec{m} &= \frac{\vec{P}_0 + \vec{P}_1}{2}, &
+\vec{a} &= \frac{\vec{P}_1 - \vec{P}_0}{2}, &
+\vec{a}^\perp &= \mathbf{R}\vec{a} = \begin{bmatrix} 0 & -1 \\ 1 & 0 \end{bmatrix}\vec{a}
+\end{align}
+Let $d = |\vec{a}| = \frac{1}{2}|\vec{P}_1 - \vec{P}_0|$ denote the half-chord
+length, and $\hat{a} = \vec{a}/d$ the unit chord direction. Because internal
+faces are traversed clockwise, $\vec{a}^\perp$ points outward from the face on
+the right of the directed edge $\vec{P}_0 \to \vec{P}_1$.
+
+Every symmetric elliptic arc connecting $\vec{P}_0$ and $\vec{P}_1$ can be
+viewed as a circular arc of half-angular span $\theta \in (-\pi, \pi)$
+stretched perpendicular to the chord by a positive aspect ratio $r = e^\eta$
+(where $\eta \in \mathbb{R}$ is the log-aspect-ratio). Rather than using
+$\theta$ directly as a generalized coordinate---which would restrict the
+coordinate to a finite interval $(-\pi, \pi)$ with singular endpoints where
+numerical integration errors could overshoot $\pm\pi$---we parameterize the
+angular span by the unbounded ``circular sagitta ratio''
+\begin{align}
+\sigma = \tan\!\left(\frac{\theta}{2}\right) \in (-\infty, +\infty)
+\qquad \Longleftrightarrow \qquad
+\theta(\sigma) = 2\arctan(\sigma) \in (-\pi, \pi)
+\end{align}
+By the half-angle identities,
+\begin{align}
+\sin\theta = \frac{2\sigma}{1 + \sigma^2}, \qquad
+\cos\theta = \frac{1 - \sigma^2}{1 + \sigma^2}, \qquad
+\frac{d\theta}{d\sigma} = \frac{2}{1 + \sigma^2}
+\end{align}
+Parameterizing the curve by $s \in [-1, 1]$, we write:
+\begin{align}
+\vec{E}(s, t) = \vec{m}(t)
+  + \alpha(s, \sigma(t))\,\vec{a}(t)
+  + e^{\eta(t)}\beta(s, \sigma(t))\,\vec{a}^\perp(t)
+\end{align}
+where the two basis functions $\alpha$ and $\beta$ are defined (with $\theta =
+2\arctan\sigma$) as
+\begin{align}
+\alpha(s, \sigma) &= \frac{\sin(s\theta)}{\sin\theta}
+  = \frac{1 + \sigma^2}{2\sigma}\sin(s\theta)\\
+\beta(s, \sigma) &= \frac{\cos(s\theta) - \cos\theta}{\sin\theta}
+  = \frac{(1 + \sigma^2)\cos(s\theta) - (1 - \sigma^2)}{2\sigma}
+\end{align}
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[scale=1.65]
+% Endpoints and chord (d = 1.2)
+\coordinate (P0) at (-1.2, 0);
+\coordinate (P1) at (1.2, 0);
+\coordinate (M) at (0, 0);
+
+\draw[dashed, gray] (P0) -- (P1);
+\draw[->, thick, blue!70!black] (M) -- (1.2, 0) node[midway, below] {$\vec{a}$};
+\draw[->, thick, blue!70!black] (M) -- (0, 1.2) node[left, pos=0.52] {$\vec{a}^\perp$};
+
+% Fixed enclosed area A = (pi/2) * d^2 across all three curves:
+% 1) Semicircle: theta = 90 deg, sigma = 1.00, eta = 0 (psi = 90 deg)
+\draw[very thick, black, domain=-1:1, samples=90]
+  plot ({1.2*sin(\x*90)}, {1.2*cos(\x*90)});
+\node[right] at (1.35, 1.02) {circle ($\sigma = 1,\;\eta = 0$)};
+\draw[thin, gray] (1.33, 1.02) -- (0.78, 0.91);
+
+% 2) Pointy / tall: theta = 55 deg, sigma = 0.52, e^eta = 2.151 (psi = 72 deg)
+\draw[thick, red!75!black, densely dashed, domain=-1:1, samples=90]
+  plot ({1.2*sin(\x*55)/sin(55)}, {1.2*2.1507*(cos(\x*55)-cos(55))/sin(55)});
+\node[red!75!black, above right] at (0.45, 1.32) {tall ($\sigma < 1,\;\eta > 0$)};
+\draw[thin, red!60!gray] (0.50, 1.34) -- (0.28, 1.28);
+
+% 3) Squat / overhanging: theta = 125 deg, sigma = 1.92, e^eta = 0.398 (psi = 150 deg)
+\draw[thick, green!55!black, densely dotted, domain=-1:1, samples=100]
+  plot ({1.2*sin(\x*125)/sin(125)}, {1.2*0.3975*(cos(\x*125)-cos(125))/sin(125)});
+\node[green!55!black, right] at (1.50, 0.42) {squat ($\sigma > 1,\;\eta < 0$)};
+\draw[thin, green!45!gray] (1.48, 0.42) -- (1.36, 0.40);
+
+\fill (P0) circle (1.5pt) node[below left] {$\vec{P}_0$};
+\fill (P1) circle (1.5pt) node[below right] {$\vec{P}_1$};
+\fill (M) circle (1.2pt) node[below left] {$\vec{m}$};
+\end{tikzpicture}
+\caption{Three symmetric elliptic arcs enclosing the exact same area
+$\frac{\pi}{2}d^2$: a tall arc ($\psi \approx 72^\circ$), a semicircle
+($\psi = 90^\circ$), and a squat overhanging arc ($\psi \approx 150^\circ$).}
+\end{figure}
+
+This parameterization has several useful properties:
+\begin{itemize}
+  \item \textbf{Unbounded domain:} Every $(\sigma, \eta) \in \mathbb{R}^2$
+    produces a valid, non-degenerate elliptic arc with $\theta(\sigma) \in
+    (-\pi, \pi)$. Numerical steps can never cross $\pm\pi$ or invert the curve.
+  \item \textbf{Exact endpoints and apex:} At $s = \pm 1$, $\alpha(\pm 1,
+    \sigma) = \pm 1$ and $\beta(\pm 1, \sigma) = 0$, giving $\vec{E}(-1, t) =
+    \vec{P}_0$ and $\vec{E}(1, t) = \vec{P}_1$. At the midpoint $s = 0$,
+    $\alpha(0, \sigma) = 0$ and $\beta(0, \sigma) = \sigma$, so the apex sits
+    at $\vec{E}(0, t) = \vec{m} + e^\eta \sigma\,\vec{a}^\perp$.
+  \item \textbf{Exact circular arcs and overhanging walls:} Whenever $\eta = 0$
+    ($e^\eta = 1$), the curve is an exact circular arc of radius
+    $R = d\frac{1+\sigma^2}{2|\sigma|}$ and central angle $2|\theta|$. The
+    tangent angle $\psi$ leaving $\vec{P}_0$ relative to $\vec{a}$ satisfies
+    $\tan\psi = e^\eta\tan\theta = \frac{2\sigma e^\eta}{1 - \sigma^2}$:
+    values $|\sigma| < 1$ give acute endpoint angles ($\psi < 90^\circ$),
+    $|\sigma| = 1$ gives a semicircle or half-ellipse ($\psi = 90^\circ$), and
+    $|\sigma| > 1$ gives overhanging arcs ($\psi > 90^\circ$) spanning more
+    than $180^\circ$. Pairing $|\sigma| > 1$ with $\eta < 0$ produces wide,
+    squat walls with obtuse endpoint angles (Figure 3).
+  \item \textbf{Smooth flat-wall limit:} Both $\alpha$ and $\beta$ have
+    removable singularities at $\sigma = 0$:
+    \begin{align}
+    \alpha(s, \sigma) &= s + \frac{2}{3}s(1 - s^2)\sigma^2 + O(\sigma^4)\\
+    \beta(s, \sigma) &= (1 - s^2)\sigma
+      - \frac{(1 - s^2)(1 + s^2)}{3}\sigma^3 + O(\sigma^5)
+    \end{align}
+    Thus $\sigma = 0$ yields the straight line segment $\vec{m} + s\vec{a}$
+    smoothly for all $\eta$.
+  \item \textbf{Linear large-$|\sigma|$ scaling:} As $|\sigma| \to \infty$
+    ($|\theta| \to \pi$), both the apex height ($e^\eta |\sigma| d$) and the
+    sideways overhang ($\frac{1}{2}|\sigma| d$) grow only linearly in
+    $|\sigma|$, keeping derivatives and forces bounded and well-conditioned.
+\end{itemize}
+
+\subsection{Symmetric half-edge parameters}
+Consider reversing the directed edge, swapping $\vec{P}_0 \leftrightarrow
+\vec{P}_1$ and reversing the traversal $s \mapsto -s$. Under this reversal,
+$\vec{m}$ is unchanged while $\vec{a} \mapsto -\vec{a}$ and $\vec{a}^\perp
+\mapsto -\vec{a}^\perp$. Since $\alpha(-s, -\sigma) = -\alpha(s, \sigma)$ and
+$\beta(-s, -\sigma) = -\beta(s, \sigma)$, the curve represents the exact same
+geometric wall if and only if
+\begin{align}
+(\sigma, \eta) \longmapsto (-\sigma, \eta)
+\end{align}
+Thus $\sigma$ is antisymmetric under edge reversal while $\eta$ is symmetric.
+
+To avoid privileging one directed edge of a wall over its twin, we rotate the
+two-dimensional parameter space by $45^\circ$ into two unbounded, symmetric
+scalar parameters $u(t), v(t) \in \mathbb{R}$:
+\begin{align}
+\sigma &= u - v, & \eta &= u + v
+\qquad \Longleftrightarrow \qquad
+u = \frac{\eta + \sigma}{2}, & v = \frac{\eta - \sigma}{2}
+\end{align}
+Under edge reversal ($\vec{P}_0 \leftrightarrow \vec{P}_1$), these parameters
+simply swap:
+\begin{align}
+(u, v) \longmapsto (v, u)
+\end{align}
+In the directed half-edge representation, each directed edge owns exactly one
+scalar shape parameter: $u$ belongs to the forward directed edge
+$\vec{P}_0 \to \vec{P}_1$, and $v$ belongs to its twin
+$\vec{P}_1 \to \vec{P}_0$. A flat circular wall ($\sigma = 0, \eta = 0$) is
+simply $u = v = 0$, and any circular arc of sagitta ratio $\sigma$ satisfies
+$u = -v = \sigma / 2$. By the chain rule, partial derivatives with respect to
+$u$ and $v$ follow immediately from those with respect to $\sigma$ and $\eta$:
+\begin{align}
+\frac{\partial}{\partial u} &= \frac{\partial}{\partial \eta} + \frac{\partial}{\partial \sigma}, &
+\frac{\partial}{\partial v} &= \frac{\partial}{\partial \eta} - \frac{\partial}{\partial \sigma}
+\end{align}
+
+\clearpage
+\section{Physics}
+The configuration of a bubble cluster at any time $t$ is completely specified
+by the positions of all vertices and the two symmetric shape parameters $(u, v)$
+of every wall. We collect these generalized coordinates into a vector
+$\vec{q}(t) = (q_1(t), q_2(t), \dots, q_N(t))^\top \in \mathbb{R}^N$. If the
+graph has $V$ vertices and $E$ undirected edges (with $3V = 2E$ for a 3-regular
+graph), then $N = 2V + 2E$.
+
+To derive equations of motion we use Lagrangian mechanics. We define the
+Lagrangian $\mathcal{L}_T = K_T - V_T$ as the total kinetic energy minus the
+total potential energy of the system. Stationary paths of the action satisfy the
+Euler--Lagrange equations:
+\begin{align}
+\frac{d}{dt}\frac{\partial \mathcal{L}_T}{\partial \dot{q}_i}
+= \frac{\partial \mathcal{L}_T}{\partial q_i}
+\qquad \text{for each } q_i
+\end{align}
+
+\subsection{Kinetic Energy}
+For a single undirected wall $e$ connecting $\vec{P}_0$ and $\vec{P}_1$, group
+its six local generalized coordinates with the edge parameters ordered before
+the vertex coordinates:
+\begin{align}
+\vec{q}_e = \begin{bmatrix} u & v & x_0 & y_0 & x_1 & y_1 \end{bmatrix}^\top
+\end{align}
+Differentiating $\vec{E}(s, t)$ with respect to time gives the velocity of point
+$s \in [-1, 1]$ on the wall:
+\begin{align}
+\dot{\vec{E}}(s, t) = \mathbf{J}_e(s, \vec{q}_e)\,\dot{\vec{q}}_e
+\end{align}
+where $\mathbf{J}_e(s, \vec{q}_e) = \frac{\partial \vec{E}}{\partial \vec{q}_e}
+\in \mathbb{R}^{2 \times 6}$ is the local Jacobian matrix. Rewriting the curve
+as
+\begin{align*}
+\vec{E}(s, t) = \frac{1 - \alpha}{2}\vec{P}_0
+  + \frac{1 + \alpha}{2}\vec{P}_1
+  + \frac{e^\eta \beta}{2}\mathbf{R}(\vec{P}_1 - \vec{P}_0)
+\end{align*}
+we obtain closed-form expressions for every block of $\mathbf{J}_e$:
+\begin{align}
+\frac{\partial \vec{E}}{\partial \vec{P}_0}
+  &= \frac{1 - \alpha(s, \sigma)}{2}\,\mathbf{I}_2
+   - \frac{e^\eta \beta(s, \sigma)}{2}\,\mathbf{R}\\
+\frac{\partial \vec{E}}{\partial \vec{P}_1}
+  &= \frac{1 + \alpha(s, \sigma)}{2}\,\mathbf{I}_2
+   + \frac{e^\eta \beta(s, \sigma)}{2}\,\mathbf{R}\\
+\frac{\partial \vec{E}}{\partial \sigma}
+  &= \alpha_\sigma(s, \sigma)\,\vec{a}
+   + e^\eta \beta_\sigma(s, \sigma)\,\vec{a}^\perp\\
+\frac{\partial \vec{E}}{\partial \eta}
+  &= e^\eta \beta(s, \sigma)\,\vec{a}^\perp
+\end{align}
+with the derivatives with respect to $u$ and $v$ given by
+\begin{align}
+\frac{\partial \vec{E}}{\partial u}
+  &= \frac{\partial \vec{E}}{\partial \eta} + \frac{\partial \vec{E}}{\partial \sigma}, &
+\frac{\partial \vec{E}}{\partial v}
+  &= \frac{\partial \vec{E}}{\partial \eta} - \frac{\partial \vec{E}}{\partial \sigma}
+\end{align}
+Applying the chain rule with $\theta = 2\arctan\sigma$ and canceling common
+factors of $(1 + \sigma^2)$ yields compact expressions for $\alpha_\sigma =
+\frac{\partial\alpha}{\partial\sigma}$ and $\beta_\sigma =
+\frac{\partial\beta}{\partial\sigma}$:
+\begin{align}
+\alpha_\sigma(s, \sigma) &= \frac{2\sigma\,s\cos(s\theta) - (1 - \sigma^2)\sin(s\theta)}{2\sigma^2}\\
+\beta_\sigma(s, \sigma) &= \frac{(1 + \sigma^2) - 2\sigma\,s\sin(s\theta) - (1 - \sigma^2)\cos(s\theta)}{2\sigma^2}
+\end{align}
+Both have smooth removable limits at $\sigma = 0$:
+\begin{align}
+\alpha_\sigma(s, \sigma) &= \frac{4}{3}s(1 - s^2)\sigma + O(\sigma^3)\\
+\beta_\sigma(s, \sigma) &= (1 - s^2) - (1 - s^2)(1 + s^2)\sigma^2 + O(\sigma^4)
+\end{align}
+and remain uniformly bounded as $|\sigma| \to \infty$ (approaching
+$\frac{1}{2}\sin(s\pi)$ and $\frac{1}{2}(1 + \cos(s\pi))$, respectively, with
+$\beta_\sigma(0, \sigma) \equiv 1$ identically for all $\sigma$).
+
+To assign inertia to the wall we introduce a total wall mass $m$, distributed
+uniformly in the parameter $s \in [-1, 1]$ (mass density $m/2$ per unit
+interval of $s$). Integrating the infinitesimal kinetic energy along the wall
+gives
+\begin{align}
+K_e(t) = \frac{m}{4}\int_{-1}^{1} \left|\dot{\vec{E}}(s, t)\right|^2 ds
+       = \frac{1}{2}\,\dot{\vec{q}}_e^\top \mathbf{M}_e(\vec{q}_e)\,\dot{\vec{q}}_e
+\end{align}
+where the $6 \times 6$ symmetric local mass matrix is
+\begin{align}
+\mathbf{M}_e(\vec{q}_e) = \frac{m}{2}\int_{-1}^{1}
+  \mathbf{J}_e(s, \vec{q}_e)^\top \mathbf{J}_e(s, \vec{q}_e)\,ds
+\end{align}
+Notice two important properties of $\mathbf{M}_e(\vec{q}_e)$. First, because
+$\mathbf{J}_e$ depends on $\vec{q}_e$ through $(\sigma, \eta)$ and the chord
+$\vec{a}$, the mass matrix $\mathbf{M}_e(\vec{q}_e)$ varies with time as the
+wall stretches, rotates, and bulges. Second, because $\vec{a}^\perp =
+\mathbf{R}\vec{a}$ mixes $x$ and $y$ coordinates, the $x$ and $y$ equations of
+motion are coupled through $\mathbf{M}_e(\vec{q}_e)$.
+
+There is also an important degeneracy on completely flat walls ($\sigma = 0$):
+because $\beta(s, 0) = 0$ identically, $\frac{\partial\vec{E}}{\partial\eta} =
+\vec{0}$ at $\sigma = 0$, causing $\frac{\partial\vec{E}}{\partial u}$ and
+$\frac{\partial\vec{E}}{\partial v}$ to become collinear and the $2 \times 2$
+edge-parameter block of $\mathbf{M}_e$ to lose rank. To guarantee strict
+positive definiteness for all configurations, we add a small regularizing
+inertia $\frac{1}{2}\mu(\dot{u}^2 + \dot{v}^2)$ ($\mu > 0$) to each wall's
+kinetic energy, which simply adds $\mu\mathbf{I}_2$ to the upper-left $2\times 2$
+block of $\mathbf{M}_e(\vec{q}_e)$.
+
+Summing over all walls in the cluster yields the total kinetic energy:
+\begin{align}
+K_T(t) = \sum_{e \in E} \left[
+  \frac{1}{2}\dot{\vec{q}}_e^\top \mathbf{M}_e(\vec{q}_e)\,\dot{\vec{q}}_e
+  + \frac{\mu}{2}(\dot{u}_e^2 + \dot{v}_e^2)
+\right]
+= \frac{1}{2}\,\dot{\vec{q}}^\top \mathbf{M}(\vec{q})\,\dot{\vec{q}}
+\end{align}
+Because each vertex is shared by three walls, the vertex coordinates appear in
+the local mass matrices of all three incident edges.
+
+\subsection{Potential Energy}
+Potential energy in the system comes from two physical sources: air pressure
+inside the bubbles and surface tension along the walls.
+
+\subsubsection{Air Pressure Potential}
+We use the ideal gas law to model the gas inside each bubble. Letting $P(t)$
+and $A(t)$ be the pressure and area of a bubble, $T$ the temperature, $N_g$ the
+number of gas particles, and $k_B$ Boltzmann's constant (modified for two
+dimensions), we assume isothermal processes with constant $N_g$:
+\begin{align*}
+P(t) = \frac{N_g k_B T}{A(t)} = \frac{\text{constant}}{A(t)}
+\end{align*}
+The work required to change a bubble's area from $A_1$ to $A_2$ is
+\begin{align*}
+\Delta E = \int_{A_1}^{A_2} P\,dA = N_g k_B T \ln\left(\frac{A_2}{A_1}\right)
+\end{align*}
+Defining the ambient pressure of the outside air as $\rho$ and the bubble's
+area at ambient pressure as $A_\rho$, the pressure potential stored in an
+internal bubble of area $A(t)$ is
+\begin{align}
+V_p(t) = -\rho A_\rho \ln\left(\frac{A(t)}{A_\rho}\right)
+       = \rho A_\rho \ln\left(\frac{A_\rho}{A(t)}\right)
+\end{align}
+
+For the external face representing the outside air, the area is infinite. Placing
+the cluster inside a large room of area $A_r$ and letting $A_m(t)$ be the total
+area of the bubble mass, the external air occupies area $A_r - A_m(t)$. Taking
+the infinite-room limit yields a well-defined external potential:
+\begin{align}
+V_{p,\text{ext}}(t) = \lim_{A_r \to \infty}
+  \rho A_r \ln\left(\frac{A_r}{A_r - A_m(t)}\right) = \rho A_m(t)
+\end{align}
+
+By Green's theorem, the area of an internal bubble whose boundary runs
+clockwise is
+\begin{align*}
+A = \frac{1}{2}\oint_{\text{CW}} (y\,dx - x\,dy)
+  = \sum_{e \in \partial F} \frac{1}{2}\int_{-1}^{1}
+    \left(E_y(s)\frac{\partial E_x(s)}{\partial s}
+        - E_x(s)\frac{\partial E_y(s)}{\partial s}\right) ds
+\end{align*}
+Evaluating this integral in closed form splits each directed edge's area
+contribution into the signed area of the chord triangle with the origin plus
+the signed area of the elliptic segment between the chord and the arc:
+\begin{align}
+A_e = \frac{1}{2}(x_1 y_0 - x_0 y_1) + d^2 e^\eta\, g(\sigma)
+\end{align}
+where
+\begin{align}
+g(\sigma) = \frac{\theta - \sin\theta\cos\theta}{\sin^2\theta}
+          = \frac{(1 + \sigma^2)^2\arctan\sigma - \sigma(1 - \sigma^2)}{2\sigma^2}
+\end{align}
+Notice that $g(\sigma)$ is an odd, smooth function with removable singularity
+at $\sigma = 0$:
+\begin{align}
+g(\sigma) = \frac{4}{3}\sigma + \frac{4}{15}\sigma^3 + O(\sigma^5)
+\end{align}
+and quadratic growth $g(\sigma) \sim \frac{\pi}{4}\sigma|\sigma|$ as $|\sigma|
+\to \infty$. Under edge reversal ($\vec{P}_0 \leftrightarrow \vec{P}_1$,
+$(u, v) \mapsto (v, u)$, so $\sigma \mapsto -\sigma$ and $\eta \mapsto \eta$),
+both terms negate, giving exact antisymmetry $A_{e_{\text{twin}}} = -A_e$.
+
+Differentiating $A_e$ yields completely closed-form area gradients for a single
+directed edge:
+\begin{align}
+\nabla_{\vec{P}_0} A_e &= \frac{1}{2}\mathbf{R}\vec{P}_1 - e^\eta g(\sigma)\,\vec{a}\\
+\nabla_{\vec{P}_1} A_e &= -\frac{1}{2}\mathbf{R}\vec{P}_0 + e^\eta g(\sigma)\,\vec{a}\\
+\frac{\partial A_e}{\partial u} &= d^2 e^\eta \bigl(g(\sigma) + g'(\sigma)\bigr)\\
+\frac{\partial A_e}{\partial v} &= d^2 e^\eta \bigl(g(\sigma) - g'(\sigma)\bigr)
+\end{align}
+where
+\begin{align}
+g'(\sigma) = \frac{(1 + \sigma^2)\bigl(\sigma - (1 - \sigma^2)\arctan\sigma\bigr)}{\sigma^3}
+           = \frac{4}{3} + \frac{4}{5}\sigma^2 + O(\sigma^4)
+\end{align}
+
+Each wall $e$ borders two faces: bubble $1$ on the right of the directed edge
+$\vec{P}_0 \to \vec{P}_1$ (contributing $+A_e$ to $A_1$) and bubble $2$ on the
+left (contributing $-A_e$ to $A_2$). Since $-\frac{\partial V_p}{\partial A} =
+\rho\frac{A_\rho}{A}$, the net generalized pressure force contributed by edge
+$e$ to any local coordinate $q_i$ of that edge is simply
+\begin{align}
+F_{p, e, q_i} = -\frac{\partial V_{Tp}}{\partial q_i}\bigg|_e
+  = \rho\left(\frac{A_{1\rho}}{A_1} - \frac{A_{2\rho}}{A_2}\right)
+    \frac{\partial A_e}{\partial q_i}
+\end{align}
+where the pressure ratio $\frac{A_{b\rho}}{A_b}$ is replaced by $1$ whenever
+face $b$ is the external face.
+
+\subsubsection{Surface Tension Potential}
+The potential energy due to surface tension is proportional to wall length, with
+surface tension coefficient $\tau$ (energy per unit length):
+\begin{align}
+V_s(t) = \tau L_e(t) = \tau \int_{-1}^{1} \left|\frac{\partial \vec{E}(s, t)}{\partial s}\right| ds
+\end{align}
+Differentiating $\vec{E}(s, t)$ with respect to $s$ gives
+\begin{align*}
+\frac{\partial \vec{E}}{\partial s}
+= \frac{(1 + \sigma^2)\arctan\sigma}{\sigma}\left(\cos(s\theta)\,\vec{a} - e^\eta \sin(s\theta)\,\vec{a}^\perp\right)
+\end{align*}
+Because $\vec{a}$ and $\vec{a}^\perp$ are orthogonal with equal magnitude $d$,
+the half-chord length factors cleanly out of the integral. Using the even
+symmetry of the integrand in $s$, we obtain
+\begin{align}
+L_e(t) = 2d\,\Phi(\sigma, \eta)
+\end{align}
+where the dimensionless arc-length factor $\Phi(\sigma, \eta)$ is
+\begin{align}
+\Phi(\sigma, \eta)
+  &= \frac{(1 + \sigma^2)\arctan\sigma}{\sigma}\int_{0}^{1} W(s, \theta, \eta)\,ds\\
+W(s, \theta, \eta)
+  &= \sqrt{\cos^2(s\theta) + e^{2\eta}\sin^2(s\theta)}
+\end{align}
+with $\theta = 2\arctan\sigma$. This integral is a form of Legendre's
+incomplete elliptic integral of the second kind and cannot be expressed in
+elementary closed form for general $\eta \neq 0$, so it is evaluated by
+numerical quadrature. Note that the radicand is strictly positive everywhere
+(bounded below by $\min(1, e^{2\eta}) > 0$), that when $\eta = 0$ (a circular
+arc), $W \equiv 1$ and $L_e = 2d\frac{(1+\sigma^2)\arctan\sigma}{\sigma} =
+2d\theta/\sin\theta$ recovers the exact circular arc length, and that
+$L_e \sim \pi d\,|\sigma|$ grows linearly as $|\sigma| \to \infty$ so the
+restoring surface-tension force stays bounded everywhere.
+
+Differentiating $V_s = 2\tau d\,\Phi(\sigma, \eta)$ gives the generalized
+surface-tension forces on the wall's vertices and shape parameters:
+\begin{align}
+\vec{F}_{s, \vec{P}_0} &= -\tau\nabla_{\vec{P}_0} L_e = +\tau\,\Phi(\sigma, \eta)\,\hat{a}\\
+\vec{F}_{s, \vec{P}_1} &= -\tau\nabla_{\vec{P}_1} L_e = -\tau\,\Phi(\sigma, \eta)\,\hat{a}\\
+F_{s, u} &= -2\tau d\left(\frac{\partial \Phi}{\partial \eta} + \frac{\partial \Phi}{\partial \sigma}\right)\\
+F_{s, v} &= -2\tau d\left(\frac{\partial \Phi}{\partial \eta} - \frac{\partial \Phi}{\partial \sigma}\right)
+\end{align}
+where the derivatives of $\Phi$ are obtained by differentiating under the
+integral sign (again canceling $(1 + \sigma^2)$ in the second term):
+\begin{align}
+\frac{\partial \Phi}{\partial \eta}
+  &= \frac{(1 + \sigma^2)\arctan\sigma}{\sigma}\int_{0}^{1}
+     \frac{e^{2\eta}\sin^2(s\theta)}{W(s, \theta, \eta)}\,ds\\
+\frac{\partial \Phi}{\partial \sigma}
+  &= \frac{\sigma - (1 - \sigma^2)\arctan\sigma}{\sigma^2}\int_{0}^{1} W(s, \theta, \eta)\,ds\nonumber\\
+  &\quad + \frac{2\arctan\sigma}{\sigma}\int_{0}^{1}
+     \frac{(e^{2\eta} - 1)\,s\sin(s\theta)\cos(s\theta)}{W(s, \theta, \eta)}\,ds
+\end{align}
+
+\paragraph{Consistency with Plateau's laws.}
+At first glance it may seem surprising that $\vec{F}_{s, \vec{P}_0}$ points
+strictly along the chord $\hat{a}$ rather than along the wall tangent. However,
+when combined with the pressure force on $\vec{P}_0$ around a closed bubble, the
+chord-triangle terms contribute $\Delta P\,\vec{a}^\perp$ per incident wall. For
+a circular arc ($\eta = 0$, $\theta = 2\arctan\sigma$) satisfying the
+Young--Laplace law $\Delta P = \tau/R = \tau\sin\theta / d$, the total force
+contributed by the wall to $\vec{P}_0$ is
+\begin{align*}
+\vec{F}_{s,\vec{P}_0} + \vec{F}_{p,\vec{P}_0}
+  &= \tau\frac{\theta}{\sin\theta}\hat{a}
+   - \frac{\tau\sin\theta}{d}\left(\frac{\theta - \sin\theta\cos\theta}{\sin^2\theta}\right)(d\hat{a})
+   + \frac{\tau\sin\theta}{d}(d\hat{a}^\perp)\\
+  &= \tau\left(\cos\theta\,\hat{a} + \sin\theta\,\hat{a}^\perp\right)
+   = \tau\,\hat{t}_0
+\end{align*}
+where $\hat{t}_0$ is the exact unit tangent vector of the circular arc leaving
+$\vec{P}_0$. Thus vertex force balance $\sum_{k=1}^{3} \tau\hat{t}_{0,k} = \vec{0}$
+enforces exact $120^\circ$ Plateau angles at every junction.
+
+\paragraph{Flat-wall eccentricity regularization.}
+Along any constant-area contour with $\sigma \neq 0$, the isoperimetric
+inequality guarantees that $\Phi(\sigma, \eta)$ attains a unique minimum at
+$\eta = 0$, so surface tension naturally restores every curved wall to a
+circular arc. Right at a completely flat wall ($\sigma = 0$), however,
+$\frac{\partial A_e}{\partial \eta} = \frac{\partial \Phi}{\partial \eta} = 0$,
+leaving $\eta$ without a restoring force. Adding a tiny regularizing potential
+\begin{align}
+V_{\text{reg}}(t) = \frac{\epsilon}{2}\eta^2 = \frac{\epsilon}{2}(u + v)^2
+\end{align}
+contributes $-\epsilon(u + v)$ to both $F_u$ and $F_v$, gently pulling $\eta$
+toward $0$ on flat walls without noticeably perturbing curved walls.
+
+\subsection{Equations of Motion}
+Since the potential energy $V_T(\vec{q})$ depends only on positions $\vec{q}$
+while the kinetic energy $K_T(\vec{q}, \dot{\vec{q}}) = \frac{1}{2}\dot{\vec{q}}^\top
+\mathbf{M}(\vec{q})\dot{\vec{q}}$ depends on both positions and velocities, the
+Euler--Lagrange equations expand to
+\begin{align}
+\sum_{j=1}^{N} M_{ij}(\vec{q})\ddot{q}_j
+  + \sum_{j=1}^{N}\sum_{k=1}^{N} \Gamma_{ijk}(\vec{q})\,\dot{q}_j\dot{q}_k
+  = F_i(\vec{q})
+\end{align}
+where $F_i(\vec{q}) = -\frac{\partial V_T}{\partial q_i}$ is the total
+generalized force (pressure, surface tension, and regularization), and the
+velocity-quadratic coefficients are the Christoffel symbols of the first kind:
+\begin{align}
+\Gamma_{ijk}(\vec{q}) = \frac{1}{2}\left(
+  \frac{\partial M_{ij}}{\partial q_k}
+  + \frac{\partial M_{ik}}{\partial q_j}
+  - \frac{\partial M_{jk}}{\partial q_i}
+\right)
+\end{align}
+
+In a heavily damped bubble simulation where wall velocities remain moderate,
+the quadratic-velocity terms $\Gamma_{ijk}\dot{q}_j\dot{q}_k$ are small compared
+to pressure, surface tension, and viscous drag, yet expensive to assemble. We
+therefore omit the Christoffel terms and solve the state-dependent linear system
+\begin{align}
+\mathbf{M}(\vec{q})\,\ddot{\vec{q}} = \vec{F}(\vec{q})
+\end{align}
+at each step. The consequences of this omission are discussed in Section 4.
+
+\clearpage
+\section{Numerical Solution}
+Because neither the surface-tension integrals nor the coupled equations of
+motion admit a closed-form solution, we advance the system numerically in
+discrete time steps $\Delta t$.
+
+\subsection{Time Integration and Friction}
+Starting from positions $\vec{q}(t_n)$ and velocities $\dot{\vec{q}}(t_n)$,
+we assemble the forces $\vec{F}(\vec{q}(t_n))$ and mass matrix
+$\mathbf{M}(\vec{q}(t_n))$, solve for the accelerations $\ddot{\vec{q}}(t_n)$,
+and step forward using a modified forward Euler update with trapezoidal
+position integration:
+\begin{align}
+\ddot{\vec{q}}(t_n) &= \mathbf{M}(\vec{q}(t_n))^{-1}\vec{F}(\vec{q}(t_n))\\
+\dot{\vec{q}}(t_{n+1}) &= (1 - \Delta t\, c_f)\,\dot{\vec{q}}(t_n)
+  + \Delta t\,\ddot{\vec{q}}(t_n)\\
+\vec{q}(t_{n+1}) &= \vec{q}(t_n)
+  + \Delta t\left(\frac{\dot{\vec{q}}(t_{n+1}) + \dot{\vec{q}}(t_n)}{2}\right)
+\end{align}
+Here $c_f$ is a linear drag coefficient modeling friction. Friction not only
+produces realistic viscous damping of bubble oscillations, but is also
+essential for stabilizing explicit time integration.
+
+\subsection{Block-Schur Reduction}
+The most expensive step of each frame is solving
+\begin{align}
+\mathbf{M}(\vec{q})\,\vec{Q} = \vec{F}
+\end{align}
+where $\vec{Q} = \ddot{\vec{q}}$. Unlike a constant-mass system,
+$\mathbf{M}(\vec{q})$ changes at every frame, so it cannot be factored once per
+graph topology. Nevertheless, its sparsity pattern allows an exact reduction to
+a much smaller vertex system in linear time.
+
+Order the generalized coordinates with all edge shape parameters $\vec{Q}_e \in
+\mathbb{R}^{2E}$ first (grouped in matching pairs $(u_e, v_e)$ per wall) and
+all vertex coordinates $\vec{Q}_v \in \mathbb{R}^{2V}$ second (grouped in
+$(x_i, y_i)$ pairs per vertex):
+\begin{align}
+\begin{bmatrix}
+\mathbf{A}(\vec{q}) & \mathbf{B}(\vec{q}) \\
+\mathbf{B}(\vec{q})^\top & \mathbf{D}(\vec{q})
+\end{bmatrix}
+\begin{bmatrix} \vec{Q}_e \\ \vec{Q}_v \end{bmatrix}
+=
+\begin{bmatrix} \vec{F}_e \\ \vec{F}_v \end{bmatrix}
+\end{align}
+Because each wall's shape parameters $(u_e, v_e)$ appear only in that single
+wall's kinetic energy, the submatrix $\mathbf{A}(\vec{q}) \in \mathbb{R}^{2E
+\times 2E}$ is \textbf{strictly block-diagonal}, consisting of one symmetric
+positive-definite $2 \times 2$ block $\mathbf{A}_e + \mu\mathbf{I}_2$ per wall:
+\begin{align}
+\mathbf{A}(\vec{q}) = \operatorname{blockdiag}(\mathbf{A}_1 + \mu\mathbf{I}_2,\;
+  \dots,\; \mathbf{A}_E + \mu\mathbf{I}_2)
+\end{align}
+Inverting a $2 \times 2$ matrix requires only a handful of scalar operations, so
+$\mathbf{A}(\vec{q})^{-1}$ is computed exactly in $O(E)$ time every frame.
+
+Applying block LU decomposition:
+\begin{align}
+\begin{bmatrix}
+\mathbf{A} & \mathbf{B} \\
+\mathbf{B}^\top & \mathbf{D}
+\end{bmatrix}
+=
+\begin{bmatrix}
+\mathbf{I} & \mathbf{0} \\
+\mathbf{B}^\top \mathbf{A}^{-1} & \mathbf{I}
+\end{bmatrix}
+\begin{bmatrix}
+\mathbf{A} & \mathbf{0} \\
+\mathbf{0} & \mathbf{S}
+\end{bmatrix}
+\begin{bmatrix}
+\mathbf{I} & \mathbf{A}^{-1}\mathbf{B} \\
+\mathbf{0} & \mathbf{I}
+\end{bmatrix}
+\end{align}
+where $\mathbf{S}(\vec{q}) = \mathbf{D}(\vec{q}) - \mathbf{B}(\vec{q})^\top
+\mathbf{A}(\vec{q})^{-1}\mathbf{B}(\vec{q}) \in \mathbb{R}^{2V \times 2V}$ is
+the symmetric positive-definite Schur complement. Solving sequentially gives:
+\begin{align}
+\vec{r}_v &= \vec{F}_v - \mathbf{B}^\top\mathbf{A}^{-1}\vec{F}_e\\
+\mathbf{S}(\vec{q})\,\vec{Q}_v &= \vec{r}_v\\
+\vec{Q}_e &= \mathbf{A}^{-1}\bigl(\vec{F}_e - \mathbf{B}\vec{Q}_v\bigr)
+\end{align}
+
+Crucially, both $\vec{r}_v$ and $\mathbf{S}(\vec{q})$ assemble purely locally,
+one edge at a time. Partitioning each wall's $6 \times 6$ local mass matrix
+$\mathbf{M}_e$ into its $2 \times 2$ edge block $\mathbf{A}_e$, its $2 \times 4$
+coupling block $\mathbf{B}_e$, and its $4 \times 4$ vertex block $\mathbf{D}_e$,
+wall $e$ contributes
+\begin{align}
+\mathbf{S}_e = \mathbf{D}_e - \mathbf{B}_e^\top (\mathbf{A}_e + \mu\mathbf{I}_2)^{-1}\mathbf{B}_e
+  \in \mathbb{R}^{4 \times 4}
+\end{align}
+directly to the $2 \times 2$ diagonal blocks of its two endpoints and to the
+$2 \times 2$ off-diagonal block connecting them. Thus $\mathbf{S}(\vec{q})$ has
+the sparsity pattern of the 3-regular bubble graph: each vertex couples only to
+itself and its three graph neighbors. Once $\vec{Q}_v$ is known, recovering
+$\vec{Q}_e$ is again completely local per edge.
+
+\subsection{Linear-Time Vertex Solve}
+For small graphs, $\mathbf{S}(\vec{q})\vec{Q}_v = \vec{r}_v$ may be solved
+directly via Cholesky decomposition. To keep the per-frame cost strictly $O(V)$
+on larger clusters, we exploit the block structure of $\mathbf{S}(\vec{q})$.
+
+Let $\mathbf{D}_S = \operatorname{blockdiag}(\mathbf{S}_{11}, \dots,
+\mathbf{S}_{VV})$ denote the $2 \times 2$ block diagonal of $\mathbf{S}(\vec{q})$.
+Each $2 \times 2$ block $\mathbf{S}_{ii}$ is symmetric positive definite and
+trivially inverted in closed form. Define the block-Jacobi iteration matrix
+\begin{align}
+\mathbf{T} = \mathbf{I} - \mathbf{D}_S^{-1}\mathbf{S}
+\end{align}
+which has zero $2 \times 2$ diagonal blocks and non-zero $2 \times 2$
+off-diagonal blocks $-\mathbf{S}_{ii}^{-1}\mathbf{S}_{ij}$ only for adjacent
+vertices $(i, j)$. Because $\mathbf{S}$ is strongly block-diagonally dominant,
+the spectral radius $\rho(\mathbf{T}) < 1$, enabling two fast $O(V)$ solvers:
+
+\paragraph{1. Truncated Block-Neumann Series.}
+Expanding $\mathbf{S}^{-1} = (\mathbf{I} - \mathbf{T})^{-1}\mathbf{D}_S^{-1}$
+in a Neumann series gives
+\begin{align}
+\vec{Q}_v = \sum_{n=0}^{\infty} \mathbf{T}^n \left(\mathbf{D}_S^{-1}\vec{r}_v\right)
+\end{align}
+Letting $\vec{z}^{(0)} = \mathbf{D}_S^{-1}\vec{r}_v$, truncating after $K$ terms
+(typically $K = 1$ or $K = 2$) requires only $K$ sparse matrix--vector products
+with $\mathbf{T}$:
+\begin{align}
+\vec{Q}_v^{(K)} = \sum_{n=0}^{K} \vec{z}^{(n)},
+\qquad
+\vec{z}^{(n)} = \mathbf{T}\vec{z}^{(n-1)}
+\end{align}
+The $K = 1$ truncation is a 1-hop neighbor update, while $K = 2$ reaches two
+hops and typically reduces relative error to a few percent.
+
+\paragraph{2. Block-Jacobi Preconditioned Conjugate Gradient (PCG).}
+When higher accuracy or longer-range inertial coupling is desired, $\mathbf{D}_S^{-1}$
+serves directly as a symmetric positive-definite preconditioner for Conjugate
+Gradient on $\mathbf{S}\vec{Q}_v = \vec{r}_v$. Warm-starting from the previous
+frame's vertex accelerations $\vec{Q}_v(t_{n-1})$, a small fixed number of PCG
+iterations (typically 3--5) achieves tight convergence while remaining strictly
+$O(V)$ per frame.
+
+\subsection{Quadrature and Small-Sagitta Evaluation}
+Both the surface-tension integrals ($\Phi$, $\frac{\partial\Phi}{\partial\sigma}$,
+$\frac{\partial\Phi}{\partial\eta}$) and the local mass matrix
+$\mathbf{M}_e(\vec{q}_e)$ are evaluated numerically with $N_q$-point
+Gauss--Legendre quadrature on $[-1, 1]$ (with $N_q = 4$ typically sufficient):
+\begin{align}
+\mathbf{M}_e(\vec{q}_e) \approx \frac{m}{2}\sum_{k=1}^{N_q}
+  w_k\,\mathbf{J}_e(s_k, \vec{q}_e)^\top \mathbf{J}_e(s_k, \vec{q}_e)
+\end{align}
+For the surface-tension integral on $[0, 1]$, the nodes and weights are mapped
+linearly via $\tilde{s}_k = \frac{1}{2}(s_k + 1)$ and $\tilde{w}_k = \frac{1}{2}w_k$.
+
+Near flat walls ($|\sigma| \ll 1$), direct evaluation of expressions dividing by
+$\sigma$, $\sigma^2$, or $\sigma^3$ suffers from floating-point cancellation.
+For $|\sigma| < 10^{-4}$, the removable singularities should be evaluated using
+their Taylor expansions:
+\begin{align*}
+\alpha(s, \sigma) &\approx s + \frac{2}{3}s(1-s^2)\sigma^2\\
+\beta(s, \sigma) &\approx (1-s^2)\sigma - \frac{(1-s^2)(1+s^2)}{3}\sigma^3\\
+\alpha_\sigma(s, \sigma) &\approx \frac{4}{3}s(1-s^2)\sigma\\
+\beta_\sigma(s, \sigma) &\approx (1-s^2) - (1-s^2)(1+s^2)\sigma^2\\
+g(\sigma) &\approx \frac{4}{3}\sigma + \frac{4}{15}\sigma^3,
+\qquad
+g'(\sigma) \approx \frac{4}{3} + \frac{4}{5}\sigma^2\\
+\frac{(1+\sigma^2)\arctan\sigma}{\sigma} &\approx 1 + \frac{2}{3}\sigma^2,
+\qquad
+\frac{2\arctan\sigma}{\sigma} \approx 2 - \frac{2}{3}\sigma^2\\
+\frac{\sigma - (1-\sigma^2)\arctan\sigma}{\sigma^2} &\approx \frac{4}{3}\sigma - \frac{8}{15}\sigma^3
+\end{align*}
+
+\subsection{Configuration Parameter Consolidation}
+The model contains seven physical and numerical parameters: wall mass $m$,
+ambient pressure $\rho$, surface tension $\tau$, drag coefficient $c_f$, time
+step $\Delta t$, inertia regularizer $\mu$, and flat-wall regularizer $\epsilon$.
+
+Rescaling time into units of $\Delta t$ sets $\Delta t = 1$ without restricting
+the configuration space, simplifying the velocity update to
+\begin{align}
+\dot{\vec{q}}(t_{n+1}) = (1 - c_f)\,\dot{\vec{q}}(t_n) + \ddot{\vec{q}}(t_n)
+\end{align}
+Furthermore, since $m$ scales $\mathbf{M}(\vec{q})$ linearly and appears
+opposite the force and regularization constants, dividing the equations of
+motion by $m$ reduces the system to five dimensionless ratios:
+\begin{align*}
+\rho_m = \frac{\rho}{m}, \qquad
+\tau_m = \frac{\tau}{m}, \qquad
+c_f, \qquad
+\mu_m = \frac{\mu}{m}, \qquad
+\epsilon_m = \frac{\epsilon}{m}
+\end{align*}
+where $\mu_m$ and $\epsilon_m$ are chosen several orders of magnitude smaller
+than the physical parameters (e.g. $\mu_m \sim 10^{-3}$ in characteristic chord
+units) so that they act only as safeguards near $\sigma = 0$.
+
+\clearpage
+\section{Sources of Error}
+For the sake of tractability and real-time speed, several approximations have
+been introduced into the model:
+
+\begin{itemize}
+  \item \textbf{Restricted wall geometry:} Symmetric elliptic arcs have only
+    two shape degrees of freedom per wall. While they represent exact circular
+    arcs of any span up to $360^\circ$ and capture symmetric wobbling at fixed
+    area, they cannot represent asymmetric shapes or S-curves with inflection
+    points.
+  \item \textbf{Parameter-space mass density:} The kinetic energy integral
+    assumes uniform mass per unit parameter $s \in [-1, 1]$ rather than per
+    unit arc length $dL$. Because $\left|\frac{\partial\vec{E}}{\partial s}\right|$
+    varies slightly along a non-circular elliptic arc, some parts of a deformed
+    wall carry slightly different effective mass than others. (At circular
+    equilibrium $\eta = 0$, however, speed in $s$ is constant and the mass
+    density is exact.)
+  \item \textbf{Omission of Christoffel terms:} Dropping the velocity-quadratic
+    terms $\Gamma_{ijk}(\vec{q})\dot{q}_j\dot{q}_k$ from the Euler--Lagrange
+    equations breaks exact energy conservation during rapid wall deformation.
+    At moderate velocities under viscous drag, the discrepancy is small and
+    damped out cleanly.
+  \item \textbf{Flat-wall regularization:} Adding $\mu\mathbf{I}_2$ to each
+    wall's edge mass block and $\frac{1}{2}\epsilon\eta^2$ to the potential
+    energy introduces tiny artificial inertia and stiffness in $\eta$. These
+    terms are negligible for curved walls and serve only to prevent singularity
+    and drift at $\sigma = 0$.
+  \item \textbf{Approximate vertex solve:} Approximating
+    $\mathbf{S}(\vec{q})^{-1}$ by truncating the block-Neumann series or
+    stopping PCG after a fixed small number of iterations introduces a modest
+    solve error.
+  \item \textbf{Numerical quadrature:} Both the surface-tension elliptic
+    integral and the local mass matrix $\mathbf{M}_e(\vec{q}_e)$ are estimated
+    with finite-order Gauss--Legendre quadrature rather than evaluated
+    analytically.
+  \item \textbf{Explicit time integration:} The modified forward Euler method
+    is inherently conditionally unstable and remains well-behaved only because
+    of viscous drag $c_f$ and bounded step size. (In particular, because the
+    aspect ratio $e^\eta$ grows exponentially for large positive $\eta$, step
+    size or velocity capping should prevent extreme overshoots in $\eta$.)
+\end{itemize}
+
+No attempt has been made here to bound the aggregate magnitude of these errors
+analytically; in practice the equilibrium geometry is exact and the resulting
+damped dynamics are smooth and physically convincing.
+
+\end{document}
