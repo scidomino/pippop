@@ -24,14 +24,15 @@ use slotmap::SecondaryMap;
 
 const FRICTION: f32 = 0.9;
 const MAX_VELOCITY: f32 = 10.0;
-const MAX_SHAPE_VELOCITY: f32 = 0.25;
-const MAX_ETA_CLAMP: f32 = 2.5;
+const MAX_SIGMA_VELOCITY: f32 = 0.15;
+const MAX_ETA_VELOCITY: f32 = 0.10;
+const MAX_ETA_CLAMP: f32 = 1.5;
 
 /// Relative and absolute diagonal inertia regularization on each edge's 2x2 mass block
-/// (`mu_e = MU_REL * d^2 + MU_ABS`) to keep `A_e` strictly positive definite at `sigma = 0`
+/// (`mu_e = MU_REL * d^2 + MU_ABS`) to keep `A_e` well-conditioned at `sigma = 0`
 /// and on short walls.
-const MU_REL: f32 = 1e-3;
-const MU_ABS: f32 = 1e-2;
+const MU_REL: f32 = 0.05;
+const MU_ABS: f32 = 1.0;
 const PCG_ITERS: usize = 5;
 
 #[derive(Clone, Copy, Default)]
@@ -273,25 +274,28 @@ fn accelerate(graph: &mut Graph, accels: &GraphVector) {
             let au = accels.get_edge(ekey);
             let av = accels.get_edge(twin);
 
+            let arc = graph.vertices.get_arc(ekey);
+            let d = arc.half_chord().length();
             let u_shape = graph.vertices.get_edge(ekey).shape;
             let v_shape = graph.vertices.get_edge(twin).shape;
 
-            let u_vel =
-                (u_shape.velocity * FRICTION + au).clamp(-MAX_SHAPE_VELOCITY, MAX_SHAPE_VELOCITY);
-            let v_vel =
-                (v_shape.velocity * FRICTION + av).clamp(-MAX_SHAPE_VELOCITY, MAX_SHAPE_VELOCITY);
+            // Clamp velocities in the orthogonal (sigma, eta) basis so an eta spike
+            // never cancels sigma motion, and cap apex speed to MAX_VELOCITY px/frame.
+            let max_sig_vel = (MAX_VELOCITY / d.max(10.0)).min(MAX_SIGMA_VELOCITY);
+            let sig_vel = ((u_shape.velocity - v_shape.velocity) * FRICTION + (au - av))
+                .clamp(-max_sig_vel, max_sig_vel);
+            let eta_vel = ((u_shape.velocity + v_shape.velocity) * FRICTION + (au + av))
+                .clamp(-MAX_ETA_VELOCITY, MAX_ETA_VELOCITY);
 
-            let mut u_val = u_shape.value + u_vel;
-            let mut v_val = v_shape.value + v_vel;
+            let u_vel = 0.5 * (eta_vel + sig_vel);
+            let v_vel = 0.5 * (eta_vel - sig_vel);
 
-            // Keep log-aspect-ratio eta = u + v safely bounded without altering sigma = u - v
-            let eta = u_val + v_val;
-            if eta.abs() > MAX_ETA_CLAMP {
-                let sigma = u_val - v_val;
-                let clamped_eta = eta.clamp(-MAX_ETA_CLAMP, MAX_ETA_CLAMP);
-                u_val = 0.5 * (clamped_eta + sigma);
-                v_val = 0.5 * (clamped_eta - sigma);
-            }
+            let sig_val = (u_shape.value - v_shape.value) + sig_vel;
+            let eta_val =
+                ((u_shape.value + v_shape.value) + eta_vel).clamp(-MAX_ETA_CLAMP, MAX_ETA_CLAMP);
+
+            let u_val = 0.5 * (eta_val + sig_val);
+            let v_val = 0.5 * (eta_val - sig_val);
 
             let u_edge = graph.vertices.get_edge_mut(ekey);
             u_edge.shape.velocity = u_vel;
@@ -308,4 +312,230 @@ fn accelerate_point(point: &mut Point, accel: Vec2) {
     // Cap velocity to prevent instability.
     point.velocity = (point.velocity * FRICTION + accel).clamp_length_max(MAX_VELOCITY);
     point.position += point.velocity;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::bubble::BubbleStyle;
+    use crate::graphics::colors;
+
+    #[test]
+    fn test_two_bubble_equilibrium_and_120_degree_angles() {
+        let mut graph = Graph::new(
+            BubbleStyle::colored(colors::TURQUOISE),
+            BubbleStyle::colored(colors::ROSE),
+        );
+
+        for _ in 0..400 {
+            advance_frame(&mut graph);
+        }
+
+        let oa = graph.get_open_air();
+        for (bkey, bubble) in &graph.bubbles {
+            assert!(bubble.area.is_finite());
+            if bkey != oa {
+                assert!(
+                    bubble.area > 1500.0 && bubble.area < 3500.0,
+                    "Unexpected bubble equilibrium area: {}",
+                    bubble.area
+                );
+            }
+        }
+
+        // Check that every wall relaxes to circular (|eta| ~ 0) and angles at each vertex are ~120 deg
+        for (vkey, vertex) in &graph.vertices {
+            assert!(vertex.point.position.is_finite());
+            let tangents: Vec<Vec2> = vkey
+                .edge_keys()
+                .iter()
+                .map(|&ekey| graph.vertices.get_arc(ekey).tangent_at_start().normalize())
+                .collect();
+
+            for i in 0..3 {
+                let dot = tangents[i].dot(tangents[(i + 1) % 3]).clamp(-1.0, 1.0);
+                let angle_deg = dot.acos().to_degrees();
+                assert!(
+                    (angle_deg - 120.0).abs() < 4.0,
+                    "Expected ~120 deg Plateau junction, got {angle_deg:.2} deg"
+                );
+            }
+
+            for ekey in vkey.edge_keys() {
+                let edge = graph.vertices.get_edge(ekey);
+                if ekey >= edge.twin {
+                    continue;
+                }
+                let arc = graph.vertices.get_arc(ekey);
+                assert!(
+                    arc.eta().abs() < 0.05,
+                    "Expected circular equilibrium (eta ~ 0), got eta={:.4} (sigma={:.4})",
+                    arc.eta(),
+                    arc.sigma()
+                );
+                let twin_bubble = graph.vertices.get_edge(edge.twin).bubble;
+                if edge.bubble != oa && twin_bubble != oa {
+                    // Shared internal wall between equal bubbles should be flat
+                    assert!(
+                        arc.sigma().abs() < 0.05,
+                        "Expected flat internal wall, got sigma={:.4}",
+                        arc.sigma()
+                    );
+                } else {
+                    // Outer circular walls of a 2-bubble double-bubble span 240 deg -> |sigma| = sqrt(3) ~ 1.732
+                    assert!(
+                        (arc.sigma().abs() - 3.0_f32.sqrt()).abs() < 0.1,
+                        "Expected outer wall |sigma| ~ sqrt(3), got {:.4}",
+                        arc.sigma().abs()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_eccentricity_wiggle_oscillates_and_settles() {
+        let mut graph = Graph::new(
+            BubbleStyle::colored(colors::TURQUOISE),
+            BubbleStyle::colored(colors::ROSE),
+        );
+        for _ in 0..300 {
+            advance_frame(&mut graph);
+        }
+
+        // Find one outer wall and excite its eccentricity mode (eta = u + v)
+        let oa = graph.get_open_air();
+        let mut outer_ekey = None;
+        for vkey in graph.vertices.keys() {
+            for ekey in vkey.edge_keys() {
+                let edge = graph.vertices.get_edge(ekey);
+                if ekey < edge.twin
+                    && (edge.bubble == oa || graph.vertices.get_edge(edge.twin).bubble == oa)
+                {
+                    outer_ekey = Some(ekey);
+                    break;
+                }
+            }
+            if outer_ekey.is_some() {
+                break;
+            }
+        }
+        let ekey = outer_ekey.unwrap();
+        let twin = graph.vertices.get_edge(ekey).twin;
+
+        // Apply a positive eta perturbation (+0.4 on eta -> +0.2 on u and v)
+        graph.vertices.get_edge_mut(ekey).shape.value += 0.2;
+        graph.vertices.get_edge_mut(twin).shape.value += 0.2;
+        graph.update_cache();
+
+        let mut min_eta = f32::MAX;
+        let mut max_eta = f32::MIN;
+        for _ in 0..250 {
+            advance_frame(&mut graph);
+            let eta = graph.vertices.get_arc(ekey).eta();
+            assert!(eta.is_finite());
+            min_eta = min_eta.min(eta);
+            max_eta = max_eta.max(eta);
+        }
+
+        let final_eta = graph.vertices.get_arc(ekey).eta();
+        assert!(
+            min_eta < -0.02,
+            "Expected underdamped wiggle (eta crossing below 0), min_eta={min_eta:.4}, max_eta={max_eta:.4}, final={final_eta:.4}"
+        );
+        assert!(
+            final_eta.abs() < 0.03,
+            "Expected wiggle to damp back toward circular, final_eta={final_eta:.4}"
+        );
+    }
+
+    #[test]
+    fn test_cluster_growth_and_merges_stability() {
+        use crate::game::slide::SlideManager;
+        use crate::game::state::{GameState, UpdateContext};
+
+        let mut state = GameState::new(Graph::new(
+            BubbleStyle::swappable(5),
+            BubbleStyle::colored(colors::TURQUOISE),
+        ));
+        let mut slide_mgr = SlideManager::new();
+
+        let palette = [
+            colors::TURQUOISE,
+            colors::ROSE,
+            colors::GREEN,
+            colors::YELLOW,
+        ];
+
+        let mut step_sim = |state: &mut GameState, frames: usize| {
+            for _ in 0..frames {
+                advance_frame(&mut state.graph);
+                slide_mgr.update(&mut UpdateContext {
+                    state,
+                    resources: None,
+                    dt: 1.0 / 60.0,
+                });
+            }
+        };
+
+        let oa = state.graph.get_open_air();
+        for i in 0..15 {
+            let vkeys = state.graph.get_open_air_vertices();
+            let target = vkeys[i % vkeys.len()];
+            state
+                .graph
+                .spawn(target, BubbleStyle::colored(palette[i % palette.len()]));
+            step_sim(&mut state, 25);
+        }
+
+        // Perform a few merges (removing internal walls)
+        for _ in 0..3 {
+            let mut internal_edge = None;
+            for vkey in state.graph.vertices.keys() {
+                for ekey in vkey.edge_keys() {
+                    let e = state.graph.vertices.get_edge(ekey);
+                    let tb = state.graph.vertices.get_edge(e.twin).bubble;
+                    if e.bubble != oa && tb != oa && e.bubble != tb {
+                        internal_edge = Some(ekey);
+                        break;
+                    }
+                }
+                if internal_edge.is_some() {
+                    break;
+                }
+            }
+            if let Some(ekey) = internal_edge {
+                state.graph.remove_edge(ekey);
+                step_sim(&mut state, 40);
+            }
+        }
+
+        step_sim(&mut state, 150);
+
+        let graph = &state.graph;
+        for (vkey, vertex) in &graph.vertices {
+            assert!(vertex.point.position.is_finite());
+            assert!(vertex.point.velocity.is_finite());
+            for ekey in vkey.edge_keys() {
+                let s = graph.vertices.get_edge(ekey).shape;
+                assert!(s.value.is_finite() && s.velocity.is_finite());
+            }
+        }
+
+        let mut self_intersections = 0;
+        for (bkey, bubble) in &graph.bubbles {
+            assert!(bubble.area.is_finite());
+            if bubble.has_self_intersection(graph) {
+                self_intersections += 1;
+            }
+            if bkey != oa {
+                assert!(
+                    bubble.area > 500.0,
+                    "Bubble {bkey:?} collapsed to area={}",
+                    bubble.area
+                );
+            }
+        }
+        assert_eq!(self_intersections, 0, "Found self-intersecting bubbles");
+    }
 }

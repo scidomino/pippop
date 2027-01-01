@@ -7,7 +7,7 @@
 //! The architecture is split into four primary modules:
 //! - [`graph`]: A Half-Edge data structure that maintains the planar topology
 //!   of the bubbles.
-//! - [`physics`]: A custom Bezier-based physics engine that simulates surface
+//! - [`physics`]: A custom elliptic-arc physics engine that simulates surface
 //!   tension and pressure.
 //! - [`game`]: The high-level state machine and specific game logic managers
 //!   (e.g., swapping, popping, scoring).
