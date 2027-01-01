@@ -22,3 +22,20 @@ impl Point {
         }
     }
 }
+
+/// A scalar generalized coordinate and its velocity, used for symmetric half-edge
+/// elliptic arc shape parameters (`u` and `v`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ScalarParam {
+    pub value: f32,
+    pub velocity: f32,
+}
+
+impl ScalarParam {
+    pub fn new(value: f32) -> Self {
+        Self {
+            value,
+            velocity: 0.0,
+        }
+    }
+}

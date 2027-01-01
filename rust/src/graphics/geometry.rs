@@ -4,6 +4,353 @@ use std::f32::consts::PI;
 const FLATNESS: f32 = 0.5;
 const MAX_DEPTH: u32 = 10;
 
+/// 4-point Gauss-Legendre quadrature nodes and weights on [-1, 1].
+const GL4_NODES: [f32; 4] = [-0.861_136_3, -0.339_981_05, 0.339_981_05, 0.861_136_3];
+const GL4_WEIGHTS: [f32; 4] = [0.347_854_85, 0.652_145_15, 0.652_145_15, 0.347_854_85];
+
+const SMALL_SIGMA: f64 = 1e-3;
+const MAX_ETA: f32 = 4.0;
+
+#[derive(Debug, Clone, Copy)]
+pub struct AreaGrad {
+    pub dp0: Vec2,
+    pub dp1: Vec2,
+    pub du: f32,
+    pub dv: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct LengthGrad {
+    pub length: f32,
+    pub dp0: Vec2,
+    pub dp1: Vec2,
+    pub du: f32,
+    pub dv: f32,
+}
+
+/// A symmetric elliptic arc connecting `p0` to `p1`, parameterized by two
+/// unbounded, symmetric half-edge coordinates `u` and `v`:
+/// - circular sagitta ratio `sigma = u - v = tan(theta / 2)`
+/// - log-aspect-ratio `eta = u + v` (`eta = 0` is an exact circular arc)
+#[derive(Debug, Clone, Copy)]
+pub struct EllipticArc {
+    pub p0: Vec2,
+    pub p1: Vec2,
+    pub u: f32,
+    pub v: f32,
+}
+
+impl EllipticArc {
+    pub fn new(p0: Vec2, p1: Vec2, u: f32, v: f32) -> Self {
+        Self { p0, p1, u, v }
+    }
+
+    #[inline]
+    pub fn sigma(&self) -> f32 {
+        self.u - self.v
+    }
+
+    #[inline]
+    pub fn eta(&self) -> f32 {
+        (self.u + self.v).clamp(-MAX_ETA, MAX_ETA)
+    }
+
+    #[inline]
+    pub fn midpoint(&self) -> Vec2 {
+        0.5 * (self.p0 + self.p1)
+    }
+
+    #[inline]
+    pub fn half_chord(&self) -> Vec2 {
+        0.5 * (self.p1 - self.p0)
+    }
+
+    #[inline]
+    fn alpha(s: f32, sigma: f32) -> f32 {
+        let s = s as f64;
+        let sig = sigma as f64;
+        let val = if sig.abs() < SMALL_SIGMA {
+            s + (2.0 / 3.0) * s * (1.0 - s * s) * sig * sig
+        } else {
+            let theta = 2.0 * sig.atan();
+            (1.0 + sig * sig) * (s * theta).sin() / (2.0 * sig)
+        };
+        val as f32
+    }
+
+    #[inline]
+    fn beta(s: f32, sigma: f32) -> f32 {
+        let s = s as f64;
+        let sig = sigma as f64;
+        let val = if sig.abs() < SMALL_SIGMA {
+            let s2 = s * s;
+            let one_minus_s2 = 1.0 - s2;
+            one_minus_s2 * sig - one_minus_s2 * (1.0 + s2) * sig * sig * sig / 3.0
+        } else {
+            let theta = 2.0 * sig.atan();
+            let sig2 = sig * sig;
+            ((1.0 + sig2) * (s * theta).cos() - (1.0 - sig2)) / (2.0 * sig)
+        };
+        val as f32
+    }
+
+    #[inline]
+    fn alpha_sigma(s: f32, sigma: f32) -> f32 {
+        let s = s as f64;
+        let sig = sigma as f64;
+        let val = if sig.abs() < SMALL_SIGMA {
+            (4.0 / 3.0) * s * (1.0 - s * s) * sig
+        } else {
+            let theta = 2.0 * sig.atan();
+            let st = s * theta;
+            let sig2 = sig * sig;
+            (2.0 * sig * s * st.cos() - (1.0 - sig2) * st.sin()) / (2.0 * sig2)
+        };
+        val as f32
+    }
+
+    #[inline]
+    fn beta_sigma(s: f32, sigma: f32) -> f32 {
+        let s = s as f64;
+        let sig = sigma as f64;
+        let val = if sig.abs() < SMALL_SIGMA {
+            let s2 = s * s;
+            let one_minus_s2 = 1.0 - s2;
+            one_minus_s2 - one_minus_s2 * (1.0 + s2) * sig * sig
+        } else {
+            let theta = 2.0 * sig.atan();
+            let st = s * theta;
+            let sig2 = sig * sig;
+            ((1.0 + sig2) - 2.0 * sig * s * st.sin() - (1.0 - sig2) * st.cos()) / (2.0 * sig2)
+        };
+        val as f32
+    }
+
+    #[inline]
+    fn g(sigma: f32) -> f32 {
+        let sig = sigma as f64;
+        let val = if sig.abs() < SMALL_SIGMA {
+            (4.0 / 3.0) * sig + (4.0 / 15.0) * sig * sig * sig
+        } else {
+            let sig2 = sig * sig;
+            let one_plus = 1.0 + sig2;
+            (one_plus * one_plus * sig.atan() - sig * (1.0 - sig2)) / (2.0 * sig2)
+        };
+        val as f32
+    }
+
+    #[inline]
+    fn g_prime(sigma: f32) -> f32 {
+        let sig = sigma as f64;
+        let val = if sig.abs() < SMALL_SIGMA {
+            (4.0 / 3.0) + (4.0 / 5.0) * sig * sig
+        } else {
+            let sig2 = sig * sig;
+            (1.0 + sig2) * (sig - (1.0 - sig2) * sig.atan()) / (sig2 * sig)
+        };
+        val as f32
+    }
+
+    /// Evaluates a point on the arc for `s` in `[-1, 1]`.
+    pub fn eval(&self, s: f32) -> Vec2 {
+        let sigma = self.sigma();
+        let e_eta = self.eta().exp();
+        let m = self.midpoint();
+        let a = self.half_chord();
+        let a_perp = a.perp();
+        m + Self::alpha(s, sigma) * a + e_eta * Self::beta(s, sigma) * a_perp
+    }
+
+    /// Evaluates the midpoint apex `E(0) = m + e^eta * sigma * a_perp`.
+    pub fn apex(&self) -> Vec2 {
+        let a = self.half_chord();
+        self.midpoint() + self.eta().exp() * self.sigma() * a.perp()
+    }
+
+    /// Tangent vector `dE/ds` at the start vertex `p0` (`s = -1`).
+    pub fn tangent_at_start(&self) -> Vec2 {
+        let sigma = self.sigma();
+        let sig = sigma as f64;
+        let sig2 = sig * sig;
+        let psi = if sig.abs() < SMALL_SIGMA {
+            1.0 + (2.0 / 3.0) * sig2
+        } else {
+            (1.0 + sig2) * sig.atan() / sig
+        } as f32;
+        let e_eta = self.eta().exp();
+        let a = self.half_chord();
+        let a_perp = a.perp();
+        let cos_th = ((1.0 - sig2) / (1.0 + sig2)) as f32;
+        let sin_th = ((2.0 * sig) / (1.0 + sig2)) as f32;
+        psi * (cos_th * a + e_eta * sin_th * a_perp)
+    }
+
+    /// Signed area contribution of this directed edge to the clockwise face on its right.
+    pub fn area(&self) -> f32 {
+        let a = self.half_chord();
+        let d2 = a.length_squared();
+        let chord_tri = 0.5 * (self.p1.x * self.p0.y - self.p0.x * self.p1.y);
+        chord_tri + d2 * self.eta().exp() * Self::g(self.sigma())
+    }
+
+    /// Closed-form gradient of `area()` with respect to `(p0, p1, u, v)`.
+    pub fn area_grad(&self) -> AreaGrad {
+        let sigma = self.sigma();
+        let e_eta = self.eta().exp();
+        let a = self.half_chord();
+        let d2 = a.length_squared();
+        let g = Self::g(sigma);
+        let gp = Self::g_prime(sigma);
+
+        let dp0 = 0.5 * self.p1.perp() - e_eta * g * a;
+        let dp1 = -0.5 * self.p0.perp() + e_eta * g * a;
+        let du = d2 * e_eta * (g + gp);
+        let dv = d2 * e_eta * (g - gp);
+        AreaGrad { dp0, dp1, du, dv }
+    }
+
+    /// Evaluates arc length and its gradient with respect to `(p0, p1, u, v)`
+    /// via 4-point Gauss-Legendre quadrature on `[0, 1]`.
+    pub fn length_and_grad(&self) -> LengthGrad {
+        let sig = self.sigma() as f64;
+        let eta = self.eta() as f64;
+        let theta = 2.0 * sig.atan();
+        let e2 = (2.0 * eta).exp();
+        let sig2 = sig * sig;
+
+        let (psi, psi_p, two_atan_over_sig) = if sig.abs() < SMALL_SIGMA {
+            (
+                1.0 + (2.0 / 3.0) * sig2,
+                (4.0 / 3.0) * sig - (8.0 / 15.0) * sig * sig2,
+                2.0 - (2.0 / 3.0) * sig2,
+            )
+        } else {
+            let at = sig.atan();
+            (
+                (1.0 + sig2) * at / sig,
+                (sig - (1.0 - sig2) * at) / sig2,
+                2.0 * at / sig,
+            )
+        };
+
+        let mut int_w = 0.0_f64;
+        let mut int_eta = 0.0_f64;
+        let mut int_sig = 0.0_f64;
+        for i in 0..4 {
+            let s = 0.5 * (GL4_NODES[i] as f64 + 1.0);
+            let w = 0.5 * (GL4_WEIGHTS[i] as f64);
+            let (sn, cs) = (s * theta).sin_cos();
+            let big_w = (cs * cs + e2 * sn * sn).sqrt();
+            int_w += w * big_w;
+            int_eta += w * (e2 * sn * sn) / big_w;
+            int_sig += w * ((e2 - 1.0) * s * sn * cs) / big_w;
+        }
+
+        let phi = (psi * int_w) as f32;
+        let dphi_deta = (psi * int_eta) as f32;
+        let dphi_dsig = (psi_p * int_w + two_atan_over_sig * int_sig) as f32;
+
+        let a = self.half_chord();
+        let d = a.length();
+        let a_hat = if d > 1e-8 { a / d } else { Vec2::ZERO };
+
+        LengthGrad {
+            length: 2.0 * d * phi,
+            dp0: -phi * a_hat,
+            dp1: phi * a_hat,
+            du: 2.0 * d * (dphi_deta + dphi_dsig),
+            dv: 2.0 * d * (dphi_deta - dphi_dsig),
+        }
+    }
+
+    /// Evaluates the 2x6 Jacobian `dE/dq_e` at `s` in `[-1, 1]`, with columns
+    /// ordered `[u, v, p0.x, p0.y, p1.x, p1.y]`.
+    pub fn jacobian(&self, s: f32) -> [[f32; 6]; 2] {
+        let sigma = self.sigma();
+        let e_eta = self.eta().exp();
+        let a = self.half_chord();
+        let a_perp = a.perp();
+
+        let al = Self::alpha(s, sigma);
+        let be = Self::beta(s, sigma);
+        let al_s = Self::alpha_sigma(s, sigma);
+        let be_s = Self::beta_sigma(s, sigma);
+
+        let de_dsig = al_s * a + e_eta * be_s * a_perp;
+        let de_deta = e_eta * be * a_perp;
+        let de_du = de_deta + de_dsig;
+        let de_dv = de_deta - de_dsig;
+
+        let c0 = 0.5 * (1.0 - al);
+        let c1 = 0.5 * (1.0 + al);
+        let r = 0.5 * e_eta * be;
+
+        [
+            [de_du.x, de_dv.x, c0, r, c1, -r],
+            [de_du.y, de_dv.y, -r, c0, r, c1],
+        ]
+    }
+
+    /// Evaluates the 6x6 symmetric local mass matrix `(1/2) * integral_{-1}^1 J^T J ds`
+    /// (unit wall mass `m = 1`) via 4-point Gauss-Legendre quadrature.
+    pub fn local_mass_matrix(&self) -> [[f32; 6]; 6] {
+        let mut m = [[0.0_f32; 6]; 6];
+        for q in 0..4 {
+            let j = self.jacobian(GL4_NODES[q]);
+            let w = 0.5 * GL4_WEIGHTS[q];
+            for r in 0..6 {
+                for c in r..6 {
+                    let val = w * (j[0][r] * j[0][c] + j[1][r] * j[1][c]);
+                    m[r][c] += val;
+                }
+            }
+        }
+        for r in 0..6 {
+            for c in 0..r {
+                m[r][c] = m[c][r];
+            }
+        }
+        m
+    }
+
+    /// Flattens the elliptic arc into a polyline (start-inclusive, end-exclusive).
+    pub fn flatten(&self, points: &mut Vec<Vec2>) {
+        let sigma = self.sigma();
+        if sigma.abs() < 1e-3 {
+            points.push(self.p0);
+            return;
+        }
+        let d = self.half_chord().length();
+        let theta = 2.0 * sigma.abs().atan();
+        let sig2 = sigma * sigma;
+        let psi = (1.0 + sig2) * sigma.abs().atan() / sigma.abs();
+        let stretch = self.eta().exp().max(1.0);
+        let est = ((d * stretch * theta * psi) / (2.0 * FLATNESS))
+            .sqrt()
+            .ceil() as usize;
+        let segments = est.clamp(2, 48);
+
+        for i in 0..segments {
+            let s = -1.0 + 2.0 * (i as f32) / (segments as f32);
+            points.push(self.eval(s));
+        }
+    }
+
+    /// Computes the area-weighted centroid contribution from this edge's flattened points
+    /// (start-inclusive, end-exclusive) closed to `self.p1`, matching clockwise area sign.
+    pub fn centroid_contrib_from_points(&self, points: &[Vec2]) -> Vec2 {
+        let mut acc = Vec2::ZERO;
+        let n = points.len();
+        for i in 0..n {
+            let a = points[i];
+            let b = if i + 1 < n { points[i + 1] } else { self.p1 };
+            let cross = b.x * a.y - a.x * b.y;
+            acc += (a + b) * cross;
+        }
+        acc / 6.0
+    }
+}
+
 pub struct Bezier {
     pub x: Vec4,
     pub y: Vec4,
@@ -445,4 +792,132 @@ fn point_in_triangle(p: Vec2, a: Vec2, b: Vec2, c: Vec2) -> bool {
     let has_pos = (d1 > 0.0) || (d2 > 0.0) || (d3 > 0.0);
 
     !(has_neg && has_pos)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_elliptic_arc_endpoints_and_reversal() {
+        let p0 = vec2(-20.0, 15.0);
+        let p1 = vec2(45.0, -10.0);
+        for &(u, v) in &[(0.0, 0.0), (0.5, -0.5), (1.1, -0.8), (-0.4, 0.7)] {
+            let fwd = EllipticArc::new(p0, p1, u, v);
+            let rev = EllipticArc::new(p1, p0, v, u);
+            assert!((fwd.eval(-1.0) - p0).length() < 1e-4);
+            assert!((fwd.eval(1.0) - p1).length() < 1e-4);
+            assert!((fwd.eval(0.0) - fwd.apex()).length() < 1e-4);
+            assert!((fwd.eval(0.35) - rev.eval(-0.35)).length() < 1e-4);
+            assert!((fwd.area() + rev.area()).abs() < 1e-2);
+            assert!((fwd.length_and_grad().length - rev.length_and_grad().length).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn test_elliptic_arc_gradients_against_fd() {
+        let p0 = vec2(-12.0, 7.0);
+        let p1 = vec2(23.0, -9.0);
+        let eps = 1e-3_f32;
+
+        for &(u, v) in &[
+            (0.0, 0.0),
+            (0.5, -0.5),
+            (1.2, -0.7),
+            (-0.3, 0.6),
+            (5.0, -4.8),
+        ] {
+            let arc = EllipticArc::new(p0, p1, u, v);
+            let ag = arc.area_grad();
+            let lg = arc.length_and_grad();
+            let j = arc.jacobian(0.37);
+
+            let ag_arr = [ag.du, ag.dv, ag.dp0.x, ag.dp0.y, ag.dp1.x, ag.dp1.y];
+            let lg_arr = [lg.du, lg.dv, lg.dp0.x, lg.dp0.y, lg.dp1.x, lg.dp1.y];
+            let base = [u, v, p0.x, p0.y, p1.x, p1.y];
+
+            for idx in 0..6 {
+                let step = if idx < 2 { eps } else { 1e-2_f32 };
+                let mut qp = base;
+                let mut qm = base;
+                qp[idx] += step;
+                qm[idx] -= step;
+                let ap = EllipticArc::new(vec2(qp[2], qp[3]), vec2(qp[4], qp[5]), qp[0], qp[1]);
+                let am = EllipticArc::new(vec2(qm[2], qm[3]), vec2(qm[4], qm[5]), qm[0], qm[1]);
+
+                let da_fd = (ap.area() - am.area()) / (2.0 * step);
+                assert!(
+                    (ag_arr[idx] - da_fd).abs() <= 1e-2 * ag_arr[idx].abs().max(1.0),
+                    "area_grad[{idx}] mismatch at ({u},{v}): an={} fd={da_fd}",
+                    ag_arr[idx]
+                );
+
+                let dl_fd =
+                    (ap.length_and_grad().length - am.length_and_grad().length) / (2.0 * step);
+                assert!(
+                    (lg_arr[idx] - dl_fd).abs() <= 1e-2 * lg_arr[idx].abs().max(1.0),
+                    "length_grad[{idx}] mismatch at ({u},{v}): an={} fd={dl_fd}",
+                    lg_arr[idx]
+                );
+
+                let de_fd = (ap.eval(0.37) - am.eval(0.37)) / (2.0 * step);
+                assert!(
+                    (j[0][idx] - de_fd.x).abs() <= 1e-2 * j[0][idx].abs().max(1.0)
+                        && (j[1][idx] - de_fd.y).abs() <= 1e-2 * j[1][idx].abs().max(1.0),
+                    "jacobian[{idx}] mismatch at ({u},{v})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_elliptic_arc_young_laplace_tangent_identity() {
+        let p0 = vec2(-15.0, 5.0);
+        let p1 = vec2(25.0, -11.0);
+        let sigma = 0.85_f32;
+        let arc = EllipticArc::new(p0, p1, 0.5 * sigma, -0.5 * sigma);
+        let theta = 2.0 * sigma.atan();
+        let d = arc.half_chord().length();
+        let tau = 0.3_f32;
+        let dp = tau * theta.sin() / d;
+
+        let lg = arc.length_and_grad();
+        let f_s = -tau * lg.dp0;
+        let a = arc.half_chord();
+        // Relative to p0, chord triangle contributes a.perp()
+        let f_p = dp * (a.perp() - EllipticArc::g(sigma) * a);
+        let f_tot = f_s + f_p;
+        let t_hat = arc.tangent_at_start().normalize();
+
+        assert!(
+            (f_tot - tau * t_hat).length() < 1e-4,
+            "Expected tangent force {}, got {}",
+            tau * t_hat,
+            f_tot
+        );
+    }
+
+    #[test]
+    fn test_elliptic_arc_circle_area_and_centroid() {
+        // Two semicircles forming a circle of radius 30 centered at (10, -20)
+        let center = vec2(10.0, -20.0);
+        let r = 30.0;
+        let p0 = center + vec2(-r, 0.0);
+        let p1 = center + vec2(r, 0.0);
+        let top = EllipticArc::new(p0, p1, 0.5, -0.5);
+        let bot = EllipticArc::new(p1, p0, 0.5, -0.5);
+
+        let area = top.area() + bot.area();
+        let expected_area = PI * r * r;
+        assert!((area - expected_area).abs() < 1e-2);
+
+        let mut pts_top = Vec::new();
+        let mut pts_bot = Vec::new();
+        top.flatten(&mut pts_top);
+        bot.flatten(&mut pts_bot);
+        let centroid = (top.centroid_contrib_from_points(&pts_top)
+            + bot.centroid_contrib_from_points(&pts_bot))
+            / area;
+        assert!((centroid - center).length() < 0.5);
+    }
 }
